@@ -92,7 +92,9 @@ EOF
   return 0
 }
 
-public_ip() { curl -fsSL --max-time 8 https://ip.sb 2>/dev/null || echo "<你的服务器公网 IP>"; }
+public_ip() { # 优先 IPv4：手机/家庭网络未必有 IPv6，节点行用 IPv4 才稳；没 v4 再退回 v6
+  curl -4 -fsSL --max-time 8 https://ip.sb 2>/dev/null || curl -fsSL --max-time 8 https://ip.sb 2>/dev/null || echo "<你的服务器公网 IP>"
+}
 
 cert_pin() {
   [ -f "$CERT_FILE" ] || { printf ''; return 0; }
