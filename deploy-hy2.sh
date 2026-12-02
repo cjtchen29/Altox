@@ -2941,6 +2941,7 @@ main_menu() {
       say "  6) 修改伪装域名（SNI）"
       say "  7) 重新部署（覆盖当前节点）"
       say "  8) 卸载节点"
+      say ""
       say "  ── 扩展节点（与 HY2 独立，各用自己的端口与凭据）──"
       say "  9) Mieru 管理（仅 Mihomo/Clash）"
       say "  10) Sudoku 管理（仅 Mihomo/Clash）"
@@ -2970,6 +2971,7 @@ main_menu() {
     else
       say "这台机器上还没有节点。"
       say "  1) 部署新节点"
+      say ""
       say "  ── 扩展节点（与 HY2 独立，各用自己的端口与凭据）──"
       say "  9) Mieru 管理（仅 Mihomo/Clash）"
       say "  10) Sudoku 管理（仅 Mihomo/Clash）"
