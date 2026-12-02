@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # deploy-hy2.sh — Hysteria2 节点一键部署 / 管理（交互式菜单）
 #   部署新节点、查看当前节点、改主端口 / 跳跃端口 / 混淆密码 / 证书 / 伪装域名、卸载
+#   扩展节点（菜单 9/10/11）：同一台机器上另起 Mieru / Sudoku / Snell 节点，
+#   各用自己的端口与凭据（Snell 可用 Alto X/Surge；Mieru、Sudoku 只能用 Mihomo/Clash）
+#   VPS工具箱（菜单 C）：系统工具 / 测试脚本合集 / 甲骨文专区（见“VPS工具箱”一节）。
+#   扩展状态存在 /etc/hy2-ext/（dry-run 时在 ./hy2-dryrun/ext/）；HY2 流程与菜单项 1-8 不动。
 # 适用：Ubuntu / Debian（含 Oracle 云）；需要 root（--dry-run 除外）
 # 用法：
 #   bash deploy-hy2.sh              # 菜单（有节点就管理，没节点先部署）；一键拉取也这样跑：
@@ -525,6 +529,2306 @@ do_uninstall() {
   say "卸载脚本跑完了。"
 }
 
+# ---------- 扩展协议：Mieru / Sudoku / Snell ----------
+# 只在 HY2 之外另起节点，各用自己的端口与凭据；HY2 流程不动。
+# 注意：Snell 节点 Alto X / Surge 能用；Mieru、Sudoku 只能用于 Mihomo / Clash 客户端。
+EXT_DIR=/etc/hy2-ext
+
+rand_port() { printf '%s' $((RANDOM % 20000 + 20000)); }
+
+detect_ext_arch() { # 按 uname -m 填 ARCH_MITA / ARCH_SUDOKU / ARCH_SNELL（空=上游无此架构）
+  ARCH_MITA=""; ARCH_SUDOKU=""; ARCH_SNELL=""
+  case "$(uname -m)" in
+    x86_64|amd64) ARCH_MITA=amd64; ARCH_SUDOKU=linux-amd64; ARCH_SNELL=linux-amd64 ;;
+    aarch64|arm64) ARCH_MITA=arm64; ARCH_SUDOKU=linux-arm64; ARCH_SNELL=linux-aarch64 ;;
+    armv7l) ARCH_SNELL=linux-armv7l ;;
+    i386|i686) ARCH_SNELL=linux-i386 ;;
+  esac
+}
+
+port_in_use() { # port_in_use <port>：正在监听返回 0（没 ss 就认为没占用）
+  local p="$1"
+  command -v ss >/dev/null 2>&1 || return 1
+  ss -tln 2>/dev/null | grep -q ":${p}[^0-9]" && return 0
+  ss -uln 2>/dev/null | grep -q ":${p}[^0-9]" && return 0
+  return 1
+}
+
+ext_port_taken() { # ext_port_taken <port>：已被 HY2/扩展节点占用或正在监听返回 0
+  local p="$1"
+  [ -n "${PORT:-}" ] && [ "$p" = "$PORT" ] && return 0
+  grep -qE "^(MI|SU|SN)_PORT=${p}$" "$EXT_DIR"/*.meta 2>/dev/null && return 0
+  port_in_use "$p"
+}
+
+ask_ext_port() { # ask_ext_port <提示> <默认值>：返回一个空闲端口（最多 9 次重试，失败返回 1）
+  # 注意：本函数 stdout 是返回值，提示/报错必须走 stderr，否则会被调用方的 $(...) 吞进端口变量
+  local prompt="$1" def="$2" ans tries=0
+  while [ "$tries" -lt 9 ]; do
+    tries=$((tries+1))
+    ans=$(ask "$prompt" "$def")
+    case "$ans" in ''|*[!0-9]*) say "端口要是数字 1025-65535。" >&2; continue ;; esac
+    if [ "$ans" -lt 1025 ] || [ "$ans" -gt 65535 ]; then say "端口范围 1025-65535。" >&2; continue; fi
+    if ext_port_taken "$ans"; then say "端口 $ans 已被占用，换一个。" >&2; continue; fi
+    printf '%s' "$ans"
+    return 0
+  done
+  say "多次尝试都没拿到空闲端口，退出。" >&2
+  return 1
+}
+
+iptables_allow_tcp() { # 检查后加 INPUT 放行 TCP（dry-run 跳过）
+  [ "$DRY_RUN" = 1 ] && return 0
+  command -v iptables >/dev/null 2>&1 || return 0
+  iptables -C INPUT -p tcp --dport "$1" -j ACCEPT 2>/dev/null \
+    || iptables -A INPUT -p tcp --dport "$1" -j ACCEPT 2>/dev/null || true
+  return 0
+}
+iptables_del_tcp() {
+  [ "$DRY_RUN" = 1 ] && return 0
+  command -v iptables >/dev/null 2>&1 || return 0
+  while iptables -C INPUT -p tcp --dport "$1" -j ACCEPT 2>/dev/null; do
+    iptables -D INPUT -p tcp --dport "$1" -j ACCEPT 2>/dev/null || break
+  done
+  return 0
+}
+ufw_allow_tcp() {
+  [ "$DRY_RUN" = 1 ] && return 0
+  ufw_active || return 0
+  ufw allow "$1/tcp" >/dev/null || true
+}
+ufw_del_tcp() {
+  [ "$DRY_RUN" = 1 ] && return 0
+  ufw_active || return 0
+  ufw --force delete allow "$1/tcp" >/dev/null 2>&1 || true
+}
+ext_firewall_open() { iptables_allow_tcp "$1"; ufw_allow_tcp "$1"; }
+ext_firewall_close() { iptables_del_tcp "$1"; ufw_del_tcp "$1"; }
+
+ext_pid_alive() { # ext_pid_alive <pidfile>：pidfile 里的进程还在返回 0
+  local pf="$1" pid
+  [ -f "$pf" ] || return 1
+  pid=$(tr -d ' \n\r' < "$pf" 2>/dev/null || true)
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+ext_kill_pidfile() { # ext_kill_pidfile <pidfile>：杀掉 pidfile 里的进程并删 pidfile
+  local pf="$1" pid
+  [ -f "$pf" ] || return 0
+  pid=$(tr -d ' \n\r' < "$pf" 2>/dev/null || true)
+  [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+  sleep 0.5
+  [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null || true
+  rm -f "$pf"
+  return 0
+}
+
+# ---- Mieru (mita) 状态 ----
+MI_PORT=""; MI_USER=""; MI_PASS=""; MI_BIN=""; MI_SYSTEMD=0; MI_INSTALLED=0
+save_mieru_meta() {
+  mkdir -p "$EXT_DIR"
+  {
+    printf 'MI_PORT=%q\n' "$MI_PORT"
+    printf 'MI_USER=%q\n' "$MI_USER"
+    printf 'MI_PASS=%q\n' "$MI_PASS"
+    printf 'MI_BIN=%q\n' "$MI_BIN"
+    printf 'MI_SYSTEMD=%q\n' "$MI_SYSTEMD"
+    printf 'MI_INSTALLED=%q\n' "$MI_INSTALLED"
+  } > "$EXT_DIR/mieru.meta"
+  chmod 600 "$EXT_DIR/mieru.meta"
+}
+load_mieru_meta() {
+  MI_PORT=""; MI_USER=""; MI_PASS=""; MI_BIN=""; MI_SYSTEMD=0; MI_INSTALLED=0
+  # shellcheck disable=SC1090
+  [ -f "$EXT_DIR/mieru.meta" ] && . "$EXT_DIR/mieru.meta"
+  return 0
+}
+
+ext_mieru_install() { # 装 mita：优先复用已装的，否则按上游 .deb 安装；返回 0 成功
+  if command -v mita >/dev/null 2>&1; then
+    MI_BIN=$(command -v mita); MI_INSTALLED=0
+    if [ -f /lib/systemd/system/mita.service ] || [ -f /usr/lib/systemd/system/mita.service ]; then MI_SYSTEMD=1; else MI_SYSTEMD=0; fi
+    say "mita 已安装，复用：$MI_BIN"
+    return 0
+  fi
+  detect_ext_arch
+  if [ -z "$ARCH_MITA" ]; then say "这个架构（$(uname -m)）上游没有 mita .deb 包，Mieru 装不了（上游只提供 amd64/arm64 的 .deb）。"; return 1; fi
+  if [ "$DRY_RUN" = 1 ]; then
+    say "[DRY RUN] 会从 enfein/mieru 最新 release 下载 mita_${ARCH_MITA}.deb 安装"
+    MI_BIN="<dry-run>"; MI_SYSTEMD=1; MI_INSTALLED=1
+    return 0
+  fi
+  local deb_url
+  deb_url=$(curl -fsSL "https://api.github.com/repos/enfein/mieru/releases/latest" | grep -oE "https://github\.com/enfein/mieru/releases/download/[^\"]*mita_[^\"]*_${ARCH_MITA}\.deb" | head -n 1)
+  [ -n "$deb_url" ] || { say "没找到 mita ${ARCH_MITA}.deb，检查 GitHub 访问。"; return 1; }
+  mkdir -p /tmp/mieru-deb
+  curl -fsSL "$deb_url" -o /tmp/mieru-deb/mita.deb || { say "mita.deb 下载失败。"; return 1; }
+  [ -s /tmp/mieru-deb/mita.deb ] || { say "mita.deb 为空。"; return 1; }
+  if command -v dpkg >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1; then
+    dpkg -i /tmp/mieru-deb/mita.deb >/dev/null 2>&1 || true
+    if command -v mita >/dev/null 2>&1; then
+      MI_BIN=$(command -v mita); MI_SYSTEMD=1; MI_INSTALLED=1
+      rm -rf /tmp/mieru-deb
+      return 0
+    fi
+  fi
+  # 无 dpkg/systemd：手动解包取二进制（上游 .deb 内含 /usr/bin/mita）
+  if command -v dpkg-deb >/dev/null 2>&1; then
+    dpkg-deb -x /tmp/mieru-deb/mita.deb /tmp/mieru-deb/extract >/dev/null 2>&1
+  elif command -v ar >/dev/null 2>&1; then
+    (cd /tmp/mieru-deb && ar x mita.deb && mkdir -p extract && tar -xf data.tar.* -C extract) >/dev/null 2>&1
+  fi
+  local mbin
+  mbin=$(find /tmp/mieru-deb/extract -type f -name mita 2>/dev/null | head -n 1)
+  if [ -n "$mbin" ]; then
+    mkdir -p /usr/local/bin
+    cp -f "$mbin" /usr/local/bin/mita && chmod +x /usr/local/bin/mita
+    MI_BIN=/usr/local/bin/mita; MI_SYSTEMD=0; MI_INSTALLED=1
+    rm -rf /tmp/mieru-deb
+    return 0
+  fi
+  rm -rf /tmp/mieru-deb
+  say "mita 安装失败。"
+  return 1
+}
+
+ext_mieru_write_config() { # 写 $EXT_DIR/mieru.json（上游格式：portBindings + users）
+  mkdir -p "$EXT_DIR"
+  cat > "$EXT_DIR/mieru.json" <<EOF
+{
+  "portBindings": [
+    {
+      "port": ${MI_PORT},
+      "protocol": "TCP"
+    }
+  ],
+  "users": [
+    {
+      "name": "${MI_USER}",
+      "password": "${MI_PASS}"
+    }
+  ],
+  "loggingLevel": "ERROR",
+  "mtu": 1400
+}
+EOF
+  chmod 600 "$EXT_DIR/mieru.json"
+}
+
+ext_mieru_apply() { # 启动/应用 mita 配置并确认监听；返回 0 成功
+  if [ "$DRY_RUN" = 1 ]; then say "[DRY RUN] 跳过启动 mita"; return 0; fi
+  [ -n "$MI_BIN" ] && [ -x "$MI_BIN" ] || { say "mita 二进制不在：$MI_BIN"; return 1; }
+  if [ "$MI_SYSTEMD" = 1 ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable --now mita >/dev/null 2>&1 || systemctl restart mita >/dev/null 2>&1 || true
+  else
+    mkdir -p /var/run/mita /etc/mita /var/cache/mita
+    if ! ext_pid_alive "$EXT_DIR/mita.pid"; then
+      nohup "$MI_BIN" run >"$EXT_DIR/mita.log" 2>&1 &
+      printf '%s' "$!" > "$EXT_DIR/mita.pid"
+    fi
+  fi
+  local m_wait=0
+  while [ ! -S /var/run/mita/mita.sock ] && [ "$m_wait" -lt 10 ]; do sleep 0.5; m_wait=$((m_wait+1)); done
+  [ -S /var/run/mita/mita.sock ] || { say "mita 守护进程没就绪（5 秒内没出现控制 socket）。"; return 1; }
+  "$MI_BIN" stop >/dev/null 2>&1 || true
+  "$MI_BIN" replace config "$EXT_DIR/mieru.json" >"$EXT_DIR/mita_apply.log" 2>&1 \
+    || "$MI_BIN" apply config "$EXT_DIR/mieru.json" >"$EXT_DIR/mita_apply.log" 2>&1 \
+    || { say "mita 配置写入失败，见 $EXT_DIR/mita_apply.log"; return 1; }
+  "$MI_BIN" start >"$EXT_DIR/mita_start.log" 2>&1 || true
+  sleep 1
+  if command -v ss >/dev/null 2>&1 && ! port_in_use "$MI_PORT"; then say "mita 端口 $MI_PORT 没监听，见 $EXT_DIR/mita_start.log"; return 1; fi
+  return 0
+}
+
+deploy_mieru() {
+  say "========== Mieru (mita) 部署 =========="
+  say "注意：Mieru 节点只能用于 Mihomo / Clash 客户端，Alto X 和 Surge 不支持。"
+  load_state
+  local new_port
+  new_port=$(ask_ext_port "Mieru 监听端口" "$(rand_port)") || return 0
+  MI_PORT="$new_port"
+  MI_USER="mieru_$(rand_hex | cut -c1-8)"
+  MI_PASS=$(rand_hex)
+  ext_mieru_install || return 0
+  ext_mieru_write_config
+  ext_mieru_apply || { say "Mieru 启动失败，配置已留在 $EXT_DIR/mieru.json。"; return 0; }
+  ext_firewall_open "$MI_PORT"
+  persist_iptables
+  save_mieru_meta
+  say ""
+  say "========== Mieru 部署完成 =========="
+  print_mieru
+}
+
+print_mieru() {
+  load_mieru_meta
+  if [ -z "$MI_PORT" ]; then say "这台机器上还没部署 Mieru 节点。"; return 0; fi
+  local host status=""
+  if [ "$DRY_RUN" = 1 ]; then host="<你的服务器公网 IP>"; else host=$(public_ip); fi
+  if [ "$MI_SYSTEMD" = 1 ] && command -v systemctl >/dev/null 2>&1; then
+    status=$(systemctl is-active mita.service 2>/dev/null || true)
+  elif ext_pid_alive "$EXT_DIR/mita.pid"; then status="active (nohup)"; else status="未运行"; fi
+  [ -z "$status" ] && status="未知"
+  say ""
+  say "========== Mieru 节点 =========="
+  say "服务状态：$status"
+  say "服务器：$host:$MI_PORT（TCP）"
+  say "用户名：$MI_USER"
+  say "密码：$MI_PASS"
+  say ""
+  say "--- Mihomo / Clash YAML（粘进 proxies）---"
+  say "  - name: \"Mieru\""
+  say "    type: mieru"
+  say "    server: $host"
+  say "    port: $MI_PORT"
+  say "    transport: TCP"
+  say "    username: \"$MI_USER\""
+  say "    password: \"$MI_PASS\""
+  say "    multiplexing: MULTIPLEXING_LOW"
+  say "    handshake-mode: HANDSHAKE_STANDARD"
+  say ""
+  say "仅 Mihomo / Clash 可用；Alto X 和 Surge 不支持 Mieru。"
+  return 0
+}
+
+mod_mieru_port() {
+  load_mieru_meta
+  if [ -z "$MI_PORT" ]; then say "还没部署 Mieru 节点。"; return 0; fi
+  if [ ! -x "${MI_BIN:-}" ]; then ext_mieru_install || return 0; fi
+  local old="$MI_PORT" new=""
+  new=$(ask_ext_port "新 Mieru 端口" "$MI_PORT") || return 0
+  [ "$new" = "$old" ] && { say "没变。"; return 0; }
+  MI_PORT="$new"
+  ext_mieru_write_config
+  if [ "$DRY_RUN" = 0 ]; then
+    ext_mieru_apply || say "端口改了但 mita 启动失败，配置已更新。"
+    ext_firewall_close "$old"; ext_firewall_open "$MI_PORT"
+    persist_iptables
+  fi
+  save_mieru_meta
+  say "Mieru 端口已改成 $new。"
+  print_mieru
+}
+
+mod_mieru_pass() {
+  load_mieru_meta
+  if [ -z "$MI_PORT" ]; then say "还没部署 Mieru 节点。"; return 0; fi
+  if [ ! -x "${MI_BIN:-}" ]; then ext_mieru_install || return 0; fi
+  local new_pass
+  new_pass=$(ask "新 Mieru 密码（留空自动生成）" "")
+  [ -z "$new_pass" ] && new_pass=$(rand_hex)
+  MI_PASS="$new_pass"
+  ext_mieru_write_config
+  if [ "$DRY_RUN" = 0 ]; then
+    # 只改用户：上游支持 mita reload，不打断已有连接；reload 不行再停启
+    if ! "$MI_BIN" replace config "$EXT_DIR/mieru.json" >"$EXT_DIR/mita_apply.log" 2>&1 \
+      && ! "$MI_BIN" apply config "$EXT_DIR/mieru.json" >"$EXT_DIR/mita_apply.log" 2>&1; then
+      say "mita 配置写入失败，见 $EXT_DIR/mita_apply.log"
+    elif ! "$MI_BIN" reload >/dev/null 2>&1; then
+      "$MI_BIN" stop >/dev/null 2>&1 || true
+      "$MI_BIN" start >/dev/null 2>&1 || say "mita 重启失败，请手动检查。"
+    fi
+  fi
+  save_mieru_meta
+  say "Mieru 密码已更新。"
+  print_mieru
+}
+
+uninstall_mieru() {
+  load_mieru_meta
+  if [ -z "$MI_PORT" ] && [ ! -f "$EXT_DIR/mieru.json" ]; then say "这台机器上没部署 Mieru 节点。"; return 0; fi
+  local ans
+  say "要卸载 Mieru 节点吗？这会停掉 mita、删掉配置和凭据（HY2 和其他扩展节点不受影响）。"
+  ans=$(ask "输入 yes 确认卸载" "")
+  [ "$ans" = "yes" ] || { say "取消了。"; return 0; }
+  if [ "$DRY_RUN" = 0 ]; then
+    if [ "$MI_SYSTEMD" = 1 ]; then
+      systemctl stop mita >/dev/null 2>&1 || true
+      systemctl disable mita >/dev/null 2>&1 || true
+      if [ "$MI_INSTALLED" = 1 ] && command -v dpkg >/dev/null 2>&1 && dpkg -s mita >/dev/null 2>&1; then
+        dpkg -r mita >/dev/null 2>&1 || true
+      fi
+    else
+      [ -n "$MI_BIN" ] && [ -x "$MI_BIN" ] && "$MI_BIN" stop >/dev/null 2>&1 || true
+      ext_kill_pidfile "$EXT_DIR/mita.pid"
+      [ "$MI_INSTALLED" = 1 ] && [ "$MI_BIN" = "/usr/local/bin/mita" ] && rm -f /usr/local/bin/mita
+    fi
+    rm -rf /etc/mita /var/run/mita /var/cache/mita
+    [ -n "$MI_PORT" ] && ext_firewall_close "$MI_PORT"
+    persist_iptables
+  fi
+  rm -f "$EXT_DIR/mieru.meta" "$EXT_DIR/mieru.json" "$EXT_DIR/mita.pid" "$EXT_DIR/mita.log" "$EXT_DIR/mita_apply.log" "$EXT_DIR/mita_start.log"
+  say "Mieru 节点已卸载。"
+}
+
+menu_mieru() {
+  local choice=""
+  while true; do
+    load_mieru_meta
+    say ""
+    say "========== Mieru 管理 =========="
+    if [ -n "$MI_PORT" ]; then say "当前 Mieru：$MI_PORT 端口，用户 $MI_USER"; else say "还没部署 Mieru 节点。"; fi
+    say "  1) 查看 Mieru 节点"
+    say "  2) 部署 / 重新部署"
+    say "  3) 修改端口"
+    say "  4) 修改密码"
+    say "  5) 卸载"
+    say "  0) 返回"
+    read -r -p "选个操作 [0-5]: " choice || break
+    case "$choice" in
+      1) print_mieru ;;
+      2) deploy_mieru ;;
+      3) mod_mieru_port ;;
+      4) mod_mieru_pass ;;
+      5) uninstall_mieru ;;
+      0) break ;;
+      *) say "没这个选项，选 0-5。" ;;
+    esac
+  done
+}
+
+# ---- Sudoku 状态 ----
+SU_PORT=""; SU_SERVER_KEY=""; SU_CLIENT_KEY=""; SU_AEAD="aes-128-gcm"; SU_PAD_MIN=10; SU_PAD_MAX=30
+save_sudoku_meta() {
+  mkdir -p "$EXT_DIR"
+  {
+    printf 'SU_PORT=%q\n' "$SU_PORT"
+    printf 'SU_SERVER_KEY=%q\n' "$SU_SERVER_KEY"
+    printf 'SU_CLIENT_KEY=%q\n' "$SU_CLIENT_KEY"
+    printf 'SU_AEAD=%q\n' "$SU_AEAD"
+    printf 'SU_PAD_MIN=%q\n' "$SU_PAD_MIN"
+    printf 'SU_PAD_MAX=%q\n' "$SU_PAD_MAX"
+  } > "$EXT_DIR/sudoku.meta"
+  chmod 600 "$EXT_DIR/sudoku.meta"
+}
+load_sudoku_meta() {
+  SU_PORT=""; SU_SERVER_KEY=""; SU_CLIENT_KEY=""; SU_AEAD="aes-128-gcm"; SU_PAD_MIN=10; SU_PAD_MAX=30
+  # shellcheck disable=SC1090
+  [ -f "$EXT_DIR/sudoku.meta" ] && . "$EXT_DIR/sudoku.meta"
+  return 0
+}
+
+sudoku_parse_keygen() { # 从 sudoku -keygen 的输出读入，输出 "<服务端 key> <客户端 key>"；失败返回 1
+  local out client_key server_key
+  out=$(cat)
+  client_key=$(printf '%s' "$out" | grep -oE 'Available Private Key: *[0-9a-fA-F]+' | grep -oE '[0-9a-fA-F]{64,}' | head -n 1)
+  server_key=$(printf '%s' "$out" | grep -oE 'Master Public Key: *[0-9a-fA-F]+' | grep -oE '[0-9a-fA-F]{64,}' | head -n 1)
+  [ -n "$client_key" ] && [ -n "$server_key" ] || return 1
+  printf '%s %s' "$server_key" "$client_key"
+}
+
+ext_sudoku_install() { # 下载 sudoku 二进制到 /usr/local/bin/sudoku；复用已有的
+  if [ -x /usr/local/bin/sudoku ]; then say "sudoku 已安装，复用：/usr/local/bin/sudoku"; return 0; fi
+  detect_ext_arch
+  if [ -z "$ARCH_SUDOKU" ]; then say "这个架构（$(uname -m)）上游没有 sudoku 发布包，Sudoku 装不了（上游只提供 linux-amd64/arm64 的 tar.gz）。"; return 1; fi
+  if [ "$DRY_RUN" = 1 ]; then say "[DRY RUN] 会从 SUDOKU-ASCII/sudoku 最新 release 下载 sudoku-${ARCH_SUDOKU}.tar.gz"; return 0; fi
+  local asset_url
+  asset_url=$(curl -fsSL "https://api.github.com/repos/SUDOKU-ASCII/sudoku/releases/latest" | grep -oE "https://github\.com/SUDOKU-ASCII/sudoku/releases/download/[^\"]*${ARCH_SUDOKU}[^\"]*\.tar\.gz" | head -n 1)
+  [ -n "$asset_url" ] || { say "没找到 sudoku ${ARCH_SUDOKU}.tar.gz，检查 GitHub 访问。"; return 1; }
+  mkdir -p /tmp/sudoku-dl
+  curl -fsSL "$asset_url" -o /tmp/sudoku-dl/sudoku.tar.gz || { say "sudoku 下载失败。"; return 1; }
+  [ -s /tmp/sudoku-dl/sudoku.tar.gz ] && tar -tzf /tmp/sudoku-dl/sudoku.tar.gz >/dev/null 2>&1 || { say "sudoku 包损坏。"; return 1; }
+  mkdir -p /tmp/sudoku-dl/x
+  tar -xzf /tmp/sudoku-dl/sudoku.tar.gz -C /tmp/sudoku-dl/x >/dev/null 2>&1
+  local sbin
+  sbin=$(find /tmp/sudoku-dl/x -type f -name "sudoku" 2>/dev/null | head -n 1)
+  [ -n "$sbin" ] || { say "sudoku 包里没找到二进制。"; return 1; }
+  cp -f "$sbin" /usr/local/bin/sudoku && chmod +x /usr/local/bin/sudoku
+  rm -rf /tmp/sudoku-dl
+  return 0
+}
+
+ext_sudoku_write_config() { # 写 $EXT_DIR/sudoku.json（以上游 sample 为准）
+  mkdir -p "$EXT_DIR"
+  cat > "$EXT_DIR/sudoku.json" <<EOF
+{
+  "mode": "server",
+  "transport": "tcp",
+  "local_port": ${SU_PORT},
+  "fallback_address": "127.0.0.1:80",
+  "key": "${SU_SERVER_KEY}",
+  "aead": "${SU_AEAD}",
+  "suspicious_action": "fallback",
+  "padding_min": ${SU_PAD_MIN},
+  "padding_max": ${SU_PAD_MAX},
+  "ascii": "prefer_entropy",
+  "enable_pure_downlink": true,
+  "multiplex": "off",
+  "httpmask": { "disable": false, "mode": "auto", "tls": false, "host": "", "path_root": "" },
+  "reverse": { "listen": "" }
+}
+EOF
+  chmod 600 "$EXT_DIR/sudoku.json"
+}
+
+ext_sudoku_start() { # 启动 sudoku 并确认存活/监听；返回 0 成功
+  if [ "$DRY_RUN" = 1 ]; then say "[DRY RUN] 跳过启动 sudoku"; return 0; fi
+  [ -x /usr/local/bin/sudoku ] || { say "sudoku 二进制不在。"; return 1; }
+  ext_kill_pidfile "$EXT_DIR/sudoku.pid"
+  nohup /usr/local/bin/sudoku -c "$EXT_DIR/sudoku.json" >"$EXT_DIR/sudoku.log" 2>&1 &
+  printf '%s' "$!" > "$EXT_DIR/sudoku.pid"
+  sleep 1
+  ext_pid_alive "$EXT_DIR/sudoku.pid" || { say "sudoku 启动失败，见 $EXT_DIR/sudoku.log"; return 1; }
+  if command -v ss >/dev/null 2>&1 && ! port_in_use "$SU_PORT"; then say "sudoku 进程在，但端口 $SU_PORT 没监听，见 $EXT_DIR/sudoku.log"; return 1; fi
+  return 0
+}
+
+deploy_sudoku() {
+  say "========== Sudoku 部署 =========="
+  say "注意：Sudoku 节点只能用于 Mihomo / Clash 客户端，Alto X 和 Surge 不支持。"
+  say "注意：Sudoku 的 key 必须由 sudoku -keygen 生成（上游要求），不是随机字符串。"
+  load_state
+  local new_port
+  new_port=$(ask_ext_port "Sudoku 监听端口" "$(rand_port)") || return 0
+  SU_PORT="$new_port"
+  SU_AEAD="aes-128-gcm"; SU_PAD_MIN=10; SU_PAD_MAX=30
+  ext_sudoku_install || return 0
+  if [ "$DRY_RUN" = 1 ]; then
+    SU_SERVER_KEY="DRY-RUN-PLACEHOLDER"; SU_CLIENT_KEY="DRY-RUN-PLACEHOLDER"
+    say "[DRY RUN] 跳过 sudoku -keygen，key 写占位符；真部署时由 -keygen 生成。"
+  else
+    local keys
+    keys=$("/usr/local/bin/sudoku" -keygen 2>&1 | sudoku_parse_keygen) || { say "sudoku -keygen 没给出可用 key，停止。"; return 0; }
+    SU_SERVER_KEY=${keys%% *}; SU_CLIENT_KEY=${keys##* }
+  fi
+  ext_sudoku_write_config
+  ext_sudoku_start || { say "Sudoku 启动失败，配置已留在 $EXT_DIR/sudoku.json。"; return 0; }
+  ext_firewall_open "$SU_PORT"
+  persist_iptables
+  save_sudoku_meta
+  say ""
+  say "========== Sudoku 部署完成 =========="
+  print_sudoku
+}
+
+print_sudoku() {
+  load_sudoku_meta
+  if [ -z "$SU_PORT" ]; then say "这台机器上还没部署 Sudoku 节点。"; return 0; fi
+  local host status=""
+  if [ "$DRY_RUN" = 1 ]; then host="<你的服务器公网 IP>"; else host=$(public_ip); fi
+  if ext_pid_alive "$EXT_DIR/sudoku.pid"; then status="运行中"; else status="未运行"; fi
+  say ""
+  say "========== Sudoku 节点 =========="
+  say "服务状态：$status"
+  say "服务器：$host:$SU_PORT（TCP）"
+  say "客户端 key（Available Private Key）：$SU_CLIENT_KEY"
+  say "加密：$SU_AEAD，padding $SU_PAD_MIN-$SU_PAD_MAX"
+  say ""
+  say "--- Mihomo / Clash YAML（粘进 proxies）---"
+  say "  - name: \"Sudoku\""
+  say "    type: sudoku"
+  say "    server: $host"
+  say "    port: $SU_PORT"
+  say "    key: \"$SU_CLIENT_KEY\""
+  say "    aead-method: $SU_AEAD"
+  say "    padding-min: $SU_PAD_MIN"
+  say "    padding-max: $SU_PAD_MAX"
+  say ""
+  say "仅 Mihomo / Clash 可用；Alto X 和 Surge 不支持 Sudoku。"
+  say "服务端 key（Master Public Key）只存配置里，客户端用上面那个 key。"
+  return 0
+}
+
+mod_sudoku_port() {
+  load_sudoku_meta
+  if [ -z "$SU_PORT" ]; then say "还没部署 Sudoku 节点。"; return 0; fi
+  local old="$SU_PORT" new=""
+  new=$(ask_ext_port "新 Sudoku 端口" "$SU_PORT") || return 0
+  [ "$new" = "$old" ] && { say "没变。"; return 0; }
+  SU_PORT="$new"
+  ext_sudoku_write_config
+  if [ "$DRY_RUN" = 0 ]; then
+    ext_sudoku_start || say "端口改了但 sudoku 启动失败，配置已更新。"
+    ext_firewall_close "$old"; ext_firewall_open "$SU_PORT"
+    persist_iptables
+  fi
+  save_sudoku_meta
+  say "Sudoku 端口已改成 $new。"
+  print_sudoku
+}
+
+mod_sudoku_key() { # 重新生成 keypair（服务端 key + 客户端 key 一起换）
+  load_sudoku_meta
+  if [ -z "$SU_PORT" ]; then say "还没部署 Sudoku 节点。"; return 0; fi
+  if [ "$DRY_RUN" = 1 ]; then say "[DRY RUN] 跳过 sudoku -keygen（真部署时重新生成一对 key）。"; return 0; fi
+  [ -x /usr/local/bin/sudoku ] || { say "sudoku 二进制不在，先重新部署。"; return 0; }
+  local keys
+  keys=$("/usr/local/bin/sudoku" -keygen 2>&1 | sudoku_parse_keygen) || { say "sudoku -keygen 没给出可用 key，没改。"; return 0; }
+  SU_SERVER_KEY=${keys%% *}; SU_CLIENT_KEY=${keys##* }
+  ext_sudoku_write_config
+  ext_sudoku_start || say "key 换了但 sudoku 启动失败，配置已更新。"
+  save_sudoku_meta
+  say "Sudoku key 已重新生成（服务端和客户端的 key 都换了，客户端要更新）。"
+  print_sudoku
+}
+
+uninstall_sudoku() {
+  load_sudoku_meta
+  if [ -z "$SU_PORT" ] && [ ! -f "$EXT_DIR/sudoku.json" ]; then say "这台机器上没部署 Sudoku 节点。"; return 0; fi
+  local ans
+  say "要卸载 Sudoku 节点吗？这会停掉 sudoku、删掉配置和 key（HY2 和其他扩展节点不受影响）。"
+  ans=$(ask "输入 yes 确认卸载" "")
+  [ "$ans" = "yes" ] || { say "取消了。"; return 0; }
+  if [ "$DRY_RUN" = 0 ]; then
+    ext_kill_pidfile "$EXT_DIR/sudoku.pid"
+    rm -f /usr/local/bin/sudoku
+    [ -n "$SU_PORT" ] && ext_firewall_close "$SU_PORT"
+    persist_iptables
+  fi
+  rm -f "$EXT_DIR/sudoku.meta" "$EXT_DIR/sudoku.json" "$EXT_DIR/sudoku.pid" "$EXT_DIR/sudoku.log"
+  say "Sudoku 节点已卸载。"
+}
+
+menu_sudoku() {
+  local choice=""
+  while true; do
+    load_sudoku_meta
+    say ""
+    say "========== Sudoku 管理 =========="
+    if [ -n "$SU_PORT" ]; then say "当前 Sudoku：$SU_PORT 端口"; else say "还没部署 Sudoku 节点。"; fi
+    say "  1) 查看 Sudoku 节点"
+    say "  2) 部署 / 重新部署"
+    say "  3) 修改端口"
+    say "  4) 重新生成 key"
+    say "  5) 卸载"
+    say "  0) 返回"
+    read -r -p "选个操作 [0-5]: " choice || break
+    case "$choice" in
+      1) print_sudoku ;;
+      2) deploy_sudoku ;;
+      3) mod_sudoku_port ;;
+      4) mod_sudoku_key ;;
+      5) uninstall_sudoku ;;
+      0) break ;;
+      *) say "没这个选项，选 0-5。" ;;
+    esac
+  done
+}
+
+# ---- Snell v4 状态 ----
+SN_PORT=""; SN_PSK=""
+save_snell_meta() {
+  mkdir -p "$EXT_DIR"
+  {
+    printf 'SN_PORT=%q\n' "$SN_PORT"
+    printf 'SN_PSK=%q\n' "$SN_PSK"
+  } > "$EXT_DIR/snell.meta"
+  chmod 600 "$EXT_DIR/snell.meta"
+}
+load_snell_meta() {
+  SN_PORT=""; SN_PSK=""
+  # shellcheck disable=SC1090
+  [ -f "$EXT_DIR/snell.meta" ] && . "$EXT_DIR/snell.meta"
+  return 0
+}
+
+ext_snell_install() { # 下载官方 snell-server v4.1.1 到 /usr/local/bin/snell-server
+  if [ -x /usr/local/bin/snell-server ]; then say "snell-server 已安装，复用：/usr/local/bin/snell-server"; return 0; fi
+  detect_ext_arch
+  if [ -z "$ARCH_SNELL" ]; then say "这个架构（$(uname -m)）官方没有 snell-server 包，Snell 装不了。"; return 1; fi
+  if [ "$DRY_RUN" = 1 ]; then say "[DRY RUN] 会从 dl.nssurge.com 下载 snell-server-v4.1.1-${ARCH_SNELL}.zip"; return 0; fi
+  command -v unzip >/dev/null 2>&1 || { say "缺 unzip，先装：apt-get install -y unzip"; return 1; }
+  mkdir -p /tmp/snell-dl
+  curl -fsSL "https://dl.nssurge.com/snell/snell-server-v4.1.1-${ARCH_SNELL}.zip" -o /tmp/snell-dl/snell.zip || { say "snell-server 下载失败。"; return 1; }
+  [ -s /tmp/snell-dl/snell.zip ] && unzip -t /tmp/snell-dl/snell.zip >/dev/null 2>&1 || { say "snell-server 包损坏。"; return 1; }
+  mkdir -p /tmp/snell-dl/x
+  unzip -oq /tmp/snell-dl/snell.zip -d /tmp/snell-dl/x >/dev/null 2>&1
+  [ -f /tmp/snell-dl/x/snell-server ] || { say "snell-server 包里没找到二进制。"; return 1; }
+  cp -f /tmp/snell-dl/x/snell-server /usr/local/bin/snell-server && chmod +x /usr/local/bin/snell-server
+  rm -rf /tmp/snell-dl
+  return 0
+}
+
+ext_snell_write_config() { # 写 $EXT_DIR/snell.conf（Surge 官方格式）
+  mkdir -p "$EXT_DIR"
+  cat > "$EXT_DIR/snell.conf" <<EOF
+[snell-server]
+listen = ::0:${SN_PORT}
+psk = ${SN_PSK}
+ipv6 = true
+obfs = off
+EOF
+  chmod 600 "$EXT_DIR/snell.conf"
+}
+
+ext_snell_start() { # 启动 snell-server 并确认存活/监听；返回 0 成功
+  if [ "$DRY_RUN" = 1 ]; then say "[DRY RUN] 跳过启动 snell-server"; return 0; fi
+  [ -x /usr/local/bin/snell-server ] || { say "snell-server 二进制不在。"; return 1; }
+  ext_kill_pidfile "$EXT_DIR/snell.pid"
+  nohup /usr/local/bin/snell-server -c "$EXT_DIR/snell.conf" >"$EXT_DIR/snell.log" 2>&1 &
+  printf '%s' "$!" > "$EXT_DIR/snell.pid"
+  sleep 1
+  if ! ext_pid_alive "$EXT_DIR/snell.pid"; then
+    # 可能是本机没有 IPv6，退回 0.0.0.0 再试一次（跟 suoha 同款处理）
+    sed -i "s|::0|0.0.0.0|g" "$EXT_DIR/snell.conf"
+    nohup /usr/local/bin/snell-server -c "$EXT_DIR/snell.conf" >"$EXT_DIR/snell.log" 2>&1 &
+    printf '%s' "$!" > "$EXT_DIR/snell.pid"
+    sleep 1
+  fi
+  ext_pid_alive "$EXT_DIR/snell.pid" || { say "snell-server 启动失败，见 $EXT_DIR/snell.log"; return 1; }
+  if command -v ss >/dev/null 2>&1 && ! port_in_use "$SN_PORT"; then say "snell-server 进程在，但端口 $SN_PORT 没监听，见 $EXT_DIR/snell.log"; return 1; fi
+  return 0
+}
+
+deploy_snell() {
+  say "========== Snell v4 部署 =========="
+  say "Snell 节点 Alto X 和 Surge 都能用。"
+  load_state
+  local new_port
+  new_port=$(ask_ext_port "Snell 监听端口" "$(rand_port)") || return 0
+  SN_PORT="$new_port"
+  SN_PSK=$(openssl rand -base64 24 | tr -dc 'a-zA-Z0-9' | head -c 24)
+  ext_snell_install || return 0
+  ext_snell_write_config
+  ext_snell_start || { say "Snell 启动失败，配置已留在 $EXT_DIR/snell.conf。"; return 0; }
+  ext_firewall_open "$SN_PORT"
+  persist_iptables
+  save_snell_meta
+  say ""
+  say "========== Snell 部署完成 =========="
+  print_snell
+}
+
+print_snell() {
+  load_snell_meta
+  if [ -z "$SN_PORT" ]; then say "这台机器上还没部署 Snell 节点。"; return 0; fi
+  local host status=""
+  if [ "$DRY_RUN" = 1 ]; then host="<你的服务器公网 IP>"; else host=$(public_ip); fi
+  if ext_pid_alive "$EXT_DIR/snell.pid"; then status="运行中"; else status="未运行"; fi
+  say ""
+  say "========== Snell 节点 =========="
+  say "服务状态：$status"
+  say "服务器：$host:$SN_PORT（TCP，双栈监听）"
+  say "PSK：$SN_PSK"
+  say ""
+  say "--- Surge / Alto X 节点行（直接粘进 [Proxy]）---"
+  say "Snell = snell, $host, $SN_PORT, psk=$SN_PSK, version=4, reuse=true, tfo=true"
+  say ""
+  say "--- Mihomo / Clash YAML（粘进 proxies）---"
+  say "  - name: \"Snell\""
+  say "    type: snell"
+  say "    server: $host"
+  say "    port: $SN_PORT"
+  say "    psk: \"$SN_PSK\""
+  say "    version: 4"
+  say "    udp: true"
+  say "    tfo: true"
+  say ""
+  say "Snell v4，Alto X 和 Surge 都能用。"
+  return 0
+}
+
+mod_snell_port() {
+  load_snell_meta
+  if [ -z "$SN_PORT" ]; then say "还没部署 Snell 节点。"; return 0; fi
+  local old="$SN_PORT" new=""
+  new=$(ask_ext_port "新 Snell 端口" "$SN_PORT") || return 0
+  [ "$new" = "$old" ] && { say "没变。"; return 0; }
+  SN_PORT="$new"
+  ext_snell_write_config
+  if [ "$DRY_RUN" = 0 ]; then
+    ext_snell_start || say "端口改了但 snell-server 启动失败，配置已更新。"
+    ext_firewall_close "$old"; ext_firewall_open "$SN_PORT"
+    persist_iptables
+  fi
+  save_snell_meta
+  say "Snell 端口已改成 $new。"
+  print_snell
+}
+
+mod_snell_psk() {
+  load_snell_meta
+  if [ -z "$SN_PORT" ]; then say "还没部署 Snell 节点。"; return 0; fi
+  local new_psk
+  new_psk=$(ask "新 Snell PSK（留空自动生成）" "")
+  [ -z "$new_psk" ] && new_psk=$(openssl rand -base64 24 | tr -dc 'a-zA-Z0-9' | head -c 24)
+  SN_PSK="$new_psk"
+  ext_snell_write_config
+  if [ "$DRY_RUN" = 0 ]; then
+    ext_snell_start || say "PSK 换了但 snell-server 启动失败，配置已更新。"
+  fi
+  save_snell_meta
+  say "Snell PSK 已更新。"
+  print_snell
+}
+
+uninstall_snell() {
+  load_snell_meta
+  if [ -z "$SN_PORT" ] && [ ! -f "$EXT_DIR/snell.conf" ]; then say "这台机器上没部署 Snell 节点。"; return 0; fi
+  local ans
+  say "要卸载 Snell 节点吗？这会停掉 snell-server、删掉配置和 PSK（HY2 和其他扩展节点不受影响）。"
+  ans=$(ask "输入 yes 确认卸载" "")
+  [ "$ans" = "yes" ] || { say "取消了。"; return 0; }
+  if [ "$DRY_RUN" = 0 ]; then
+    ext_kill_pidfile "$EXT_DIR/snell.pid"
+    rm -f /usr/local/bin/snell-server
+    [ -n "$SN_PORT" ] && ext_firewall_close "$SN_PORT"
+    persist_iptables
+  fi
+  rm -f "$EXT_DIR/snell.meta" "$EXT_DIR/snell.conf" "$EXT_DIR/snell.pid" "$EXT_DIR/snell.log"
+  say "Snell 节点已卸载。"
+}
+
+menu_snell() {
+  local choice=""
+  while true; do
+    load_snell_meta
+    say ""
+    say "========== Snell 管理 =========="
+    if [ -n "$SN_PORT" ]; then say "当前 Snell：$SN_PORT 端口"; else say "还没部署 Snell 节点。"; fi
+    say "  1) 查看 Snell 节点"
+    say "  2) 部署 / 重新部署"
+    say "  3) 修改端口"
+    say "  4) 修改 PSK"
+    say "  5) 卸载"
+    say "  0) 返回"
+    read -r -p "选个操作 [0-5]: " choice || break
+    case "$choice" in
+      1) print_snell ;;
+      2) deploy_snell ;;
+      3) mod_snell_port ;;
+      4) mod_snell_psk ;;
+      5) uninstall_snell ;;
+      0) break ;;
+      *) say "没这个选项，选 0-5。" ;;
+    esac
+  done
+}
+
+ext_summary() { # 一行汇总三个扩展节点的状态（只读 meta，不探活）
+  local out="" p=""
+  p=$(grep -E '^MI_PORT=' "$EXT_DIR/mieru.meta" 2>/dev/null | cut -d= -f2)
+  [ -n "$p" ] && out="Mieru:$p" || out="Mieru:未部署"
+  p=$(grep -E '^SU_PORT=' "$EXT_DIR/sudoku.meta" 2>/dev/null | cut -d= -f2)
+  [ -n "$p" ] && out="$out | Sudoku:$p" || out="$out | Sudoku:未部署"
+  p=$(grep -E '^SN_PORT=' "$EXT_DIR/snell.meta" 2>/dev/null | cut -d= -f2)
+  [ -n "$p" ] && out="$out | Snell:$p" || out="$out | Snell:未部署"
+  printf '%s' "$out"
+}
+
+# ---------- VPS工具箱（主菜单快捷键 C） ----------
+# 来源：eooce/ssh_tool（本地只读分析 ~/workspace/suoha-analysis/ssh_tool.eooce.com，
+# 6978 行；只读，未执行原脚本）。做法按原脚本复现：命令是明文，按原样复现方法；
+# 跑别人脚本的项按原样调同一个地址，不换源、不改逻辑。
+# 安全确认：原脚本自带的确认全部保留；原脚本没有确认的高危改动（改 ROOT/SSH、
+# 开放所有端口、重装、重启、防火墙全开/全关、资源限制自动关机）本脚本补一次确认，选 N 即停。
+# dry-run 时所有改动只打印、不执行；确认提示本身仍会走到（可喂 N 验证即停）。
+# 两处有意的小偏离（见报告）：① 留言板（80）原脚本硬编码了一个共享密码，本脚本改
+# 为运行时让用户自己输入，脚本里不存任何密码；② 23 项原脚本把温哥华时区写错成
+# America/Vareouver（timedatectl 会失败），已纠正为 America/Vancouver。
+
+tb_dry() { # tb_dry "描述"：dry-run 时打印、不执行，返回 0；真跑时返回 1（继续执行）
+  if [ "$DRY_RUN" = 1 ]; then say "[DRY RUN] $1"; return 0; fi
+  return 1
+}
+
+tb_confirm() { # tb_confirm "提示"：问一次 y/n；y 返回 0，其他返回 1 并打印“已取消”
+  local ans
+  read -r -p "$1 [y/n]: " ans || return 1
+  case "$ans" in
+    [Yy]*) return 0 ;;
+    *) say "已取消。"; return 1 ;;
+  esac
+}
+
+tb_install() { # tb_install pkg...：按原脚本 install()，apt/dnf/yum/apk 装包
+  local pkg
+  tb_dry "安装软件包：$*" && return 0
+  for pkg in "$@"; do
+    if command -v "$pkg" >/dev/null 2>&1; then say "$pkg 已经安装了。"; continue; fi
+    say "正在安装 $pkg ..."
+    if command -v apt >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt install -y "$pkg"
+    elif command -v dnf >/dev/null 2>&1; then dnf install -y "$pkg"
+    elif command -v yum >/dev/null 2>&1; then yum install -y "$pkg"
+    elif command -v apk >/dev/null 2>&1; then apk add "$pkg"
+    else say "暂不支持你的系统！"; return 1; fi
+  done
+}
+
+tb_remove() { # tb_remove pkg...：按原脚本 remove()，卸包
+  local pkg
+  tb_dry "卸载软件包：$*" && return 0
+  for pkg in "$@"; do
+    if command -v apt >/dev/null 2>&1; then apt remove -y "$pkg" && apt autoremove -y
+    elif command -v dnf >/dev/null 2>&1; then dnf remove -y "$pkg" && dnf autoremove -y
+    elif command -v yum >/dev/null 2>&1; then yum remove -y "$pkg" && yum autoremove -y
+    elif command -v apk >/dev/null 2>&1; then apk del "$pkg"
+    else say "暂不支持你的系统！"; return 1; fi
+  done
+}
+
+tb_iptables_open() { # 按原脚本 iptables_open()：策略全 ACCEPT 并清空规则
+  tb_dry "iptables -P INPUT/FORWARD/OUTPUT ACCEPT；iptables -F" && return 0
+  iptables -P INPUT ACCEPT
+  iptables -P FORWARD ACCEPT
+  iptables -P OUTPUT ACCEPT
+  iptables -F
+}
+
+tb_run_remote() { # tb_run_remote "命令字串"：跑别人脚本前先把完整命令打出来、问一次确认
+  say "将运行：$1"
+  tb_confirm "确定运行上面这条命令吗" || return 0
+  tb_dry "$1" && return 0
+  eval "$1"
+}
+
+tb_install_java() { # 按原脚本 install_java()：装 openjdk-17
+  if command -v java >/dev/null 2>&1; then say "系统已经安装 Java。"; return 0; fi
+  say "系统中未安装 Java，正在为你安装..."
+  tb_dry "安装 openjdk-17-jdk / java-17-openjdk / openjdk17" && return 0
+  if command -v apt >/dev/null 2>&1; then apt install -y openjdk-17-jdk
+  elif command -v yum >/dev/null 2>&1; then yum install -y java-17-openjdk
+  elif command -v dnf >/dev/null 2>&1; then dnf install -y java-17-openjdk
+  elif command -v apk >/dev/null 2>&1; then apk add openjdk17
+  else say "暂不支持你的系统！"; return 1; fi
+  say "Java 安装成功。"
+}
+
+# ----- 系统工具 1：设置脚本启动快捷键 -----
+tb_sys_1() {
+  local key upper lower target
+  say "给 deploy-hy2.sh 设一个单字母快捷键（在 /usr/local/bin 下建软链）。"
+  read -r -p "请输入你需要设置的快捷按键（单个字母）: " key || return 0
+  [ -z "$key" ] && { say "你似乎什么也没输入。"; return 0; }
+  case "$key" in
+    [a-zA-Z]) : ;;
+    *) say "请输入单个大写或小写字母。"; return 0 ;;
+  esac
+  upper=$(printf '%s' "$key" | tr '[:lower:]' '[:upper:]')
+  lower=$(printf '%s' "$key" | tr '[:upper:]' '[:lower:]')
+  target=$(readlink -f "$0" 2>/dev/null || true)
+  [ -f "$target" ] || { say "当前是管道拉取运行，没有本地脚本文件可链接；请先把脚本存到本机再设快捷键。"; return 0; }
+  tb_confirm "将创建软链 /usr/local/bin/$upper 与 /usr/local/bin/$lower -> $target，确定吗" || return 0
+  tb_dry "ln -sf $target /usr/local/bin/$upper；ln -sf $target /usr/local/bin/$lower" && return 0
+  rm -f "/usr/local/bin/$upper" "/usr/local/bin/$lower" 2>/dev/null
+  ln -sf "$target" "/usr/local/bin/$upper"
+  ln -sf "$target" "/usr/local/bin/$lower"
+  hash -r >/dev/null 2>&1 || true
+  say "快捷键已设置为：$upper 和 $lower"
+}
+
+# ----- 系统工具 2：修改 ROOT 密码（原脚本改完立即重启，本脚本先确认一次） -----
+tb_sys_2() {
+  local passwd
+  say "修改 ROOT 密码。注意：按原脚本做法，改完会立即重启服务器。"
+  tb_confirm "确定修改 ROOT 密码并立即重启吗" || return 0
+  read -r -s -p "请输入新的 ROOT 密码: " passwd; echo ""
+  [ -z "$passwd" ] && { say "密码为空，已取消。"; return 0; }
+  tb_dry "echo root:*** | chpasswd；reboot" && return 0
+  echo "root:$passwd" | chpasswd && { say "Root 密码修改成功，正在重启服务器..."; sleep 1; reboot; } || say "Root 密码修改失败。"
+}
+
+# ----- 系统工具 3：开启 ROOT 密码登录（原脚本无确认，本脚本先确认一次） -----
+tb_sys_3() {
+  local passwd choice
+  say "开启 ROOT 密码登录：将设 ROOT 密码，并把 sshd_config 的 PermitRootLogin / PasswordAuthentication 改为 yes。"
+  tb_confirm "确定开启 ROOT 密码登录吗" || return 0
+  read -r -s -p "请设置你的 root 密码: " passwd; echo ""
+  [ -z "$passwd" ] && { say "密码为空，已取消。"; return 0; }
+  tb_dry "echo root:*** | chpasswd；sshd_config 改 PermitRootLogin yes / PasswordAuthentication yes；service sshd restart" && return 0
+  echo "root:$passwd" | chpasswd && say "Root 密码设置成功。" || say "Root 密码修改失败。"
+  sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin yes/g' /etc/ssh/sshd_config
+  sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/g' /etc/ssh/sshd_config
+  sed -i 's|^Include /etc/ssh/sshd_config.d/\*.conf|#&|' /etc/ssh/sshd_config
+  service sshd restart
+  say "ROOT 登录设置完毕，重启服务器生效。"
+  read -r -p "需要立即重启服务器吗？(y/n): " choice || return 0
+  case "$choice" in
+    [Yy]*) reboot ;;
+    [Nn]*) say "已取消重启。" ;;
+    *) say "无效的选择，请输入 Y 或 N。" ;;
+  esac
+}
+
+# ----- 系统工具 4：禁用修改 ROOT 密码（原脚本无确认，本脚本先确认一次） -----
+tb_sys_4() {
+  say "禁用修改 ROOT 密码：给 /etc/passwd 与 /etc/shadow 加不可变属性（chattr +i），之后连 root 也改不了密码，直到 chattr -i 解除。"
+  tb_confirm "确定禁用修改 ROOT 密码吗" || return 0
+  tb_dry "chattr +i /etc/passwd；chattr +i /etc/shadow" && return 0
+  chattr +i /etc/passwd
+  chattr +i /etc/shadow
+  say "已禁用修改 ROOT 密码。"
+}
+
+# ----- 系统工具 5：开放所有端口（原脚本无确认，本脚本先确认一次） -----
+tb_sys_5() {
+  say "开放所有端口：iptables 策略全 ACCEPT 并清空规则，同时卸载 iptables-persistent / ufw / firewalld / iptables-services。"
+  tb_confirm "确定开放所有端口吗（防火墙基本等于关掉）" || return 0
+  tb_iptables_open
+  tb_dry "卸载 iptables-persistent ufw firewalld iptables-services" && return 0
+  tb_remove iptables-persistent ufw firewalld iptables-services >/dev/null 2>&1 || true
+  say "端口已全部开放。"
+}
+
+# ----- 系统工具 6：修改 SSH 连接端口（原脚本无确认，本脚本先确认一次） -----
+tb_sys_6() {
+  local current_port new_port
+  current_port=$(grep -E '^ *Port [0-9]+' /etc/ssh/sshd_config 2>/dev/null | awk '{print $2}' || true)
+  say "当前的 SSH 端口号是：${current_port:-22（默认）}"
+  read -r -p "请输入新的 SSH 端口号: " new_port || return 0
+  case "$new_port" in
+    ''|*[!0-9]*|0) say "端口号无效（1-65535）。"; return 0 ;;
+  esac
+  [ "$new_port" -gt 65535 ] && { say "端口号无效（1-65535）。"; return 0; }
+  say "将把 SSH 端口改为 $new_port，重启 sshd，并按原脚本做法放开所有端口（清掉防火墙包）。"
+  tb_confirm "确定修改 SSH 端口为 $new_port 吗" || return 0
+  tb_dry "备份 /etc/ssh/sshd_config；sed 改 Port 为 $new_port；service sshd restart；开放所有端口" && return 0
+  sed -i 's/#Port/Port/' /etc/ssh/sshd_config
+  cp /etc/ssh/sshd_config /etc/ssh/sshd_config.bak
+  sed -i "s/Port [0-9]\+/Port $new_port/g" /etc/ssh/sshd_config
+  service sshd restart
+  say "SSH 端口已修改为：$new_port"
+  tb_iptables_open
+  tb_remove iptables-persistent ufw firewalld iptables-services >/dev/null 2>&1 || true
+}
+
+# ----- 系统工具 7：优化 DNS 地址（原脚本自带 y/n 确认） -----
+tb_sys_7() {
+  local choice ipv6_available
+  say "当前 DNS 地址："
+  if [ "$DRY_RUN" = 1 ]; then say "[DRY RUN] cat /etc/resolv.conf"; else cat /etc/resolv.conf; fi
+  say "------------------------"
+  read -r -p "是否要设置为 Cloudflare 和 Google 的 DNS 地址？(y/n): " choice || return 0
+  if [ "$choice" = "y" ]; then
+    tb_dry "写 /etc/resolv.conf：nameserver 1.1.1.1 / 8.8.8.8（有 IPv6 时再加 2606:4700:4700::1111 / 2001:4860:4860::8888）" && return 0
+    ipv6_available=0
+    if [ "$(ip -6 addr 2>/dev/null | grep -c "inet6")" -gt 0 ]; then ipv6_available=1; fi
+    say "设置 DNS 为 Cloudflare 和 Google"
+    echo "nameserver 1.1.1.1" > /etc/resolv.conf
+    echo "nameserver 8.8.8.8" >> /etc/resolv.conf
+    if [ "$ipv6_available" -eq 1 ]; then
+      echo "nameserver 2606:4700:4700::1111" >> /etc/resolv.conf
+      echo "nameserver 2001:4860:4860::8888" >> /etc/resolv.conf
+    fi
+    say "DNS 地址已更新。"
+    say "------------------------"
+    cat /etc/resolv.conf
+    say "------------------------"
+  else
+    say "DNS 设置未更改。"
+  fi
+}
+
+# ----- 系统工具 8：一键重装系统（DD；原脚本自带备份提示 + y/n 确认） -----
+tb_reinstall_os_menu() { # $1=InstallNET.sh 参数前缀：重装 OS 选择菜单（原脚本 1-14 项）
+  local sub_choice
+  while true; do
+    say ""
+    say "请保存你的 root 密码，安装后使用该密码登录，登录成功后自行修改。"
+    say "Linux 默认用户名：root 默认密码：LeitboGi0ro 默认 ssh 端口 22"
+    say "Windows 默认用户名：Administrator 默认密码：Teddysun.com 默认远程连接端口 3389"
+    say "详细参数参考 Github 项目地址：https://github.com/leitbogioro/Tools"
+    say ""
+    say " 1. 安装 Debian-12            2. 安装 Debian-13"
+    say " 3. 安装 Ubuntu-22.04         4. 安装 Ubuntu-24.04"
+    say " 5. 安装 Alpine-3.19          6. 安装 Alpine-3.20"
+    say " 7. 安装 Centos-8             8. 安装 Centos-9"
+    say " 9. 安装 Fedora-39           10. 安装 RockyLinux-9"
+    say "11. 安装 AlmaLinux-9         12. 安装 Kali-Rolling"
+    say "13. 安装 Windows-10          14. 安装 Windows-11"
+    say "-----------------------------------------------"
+    say "0. 取消安装"
+    say "---------------------"
+    read -r -p "请输入你的选择: " sub_choice || return 0
+    case "$sub_choice" in
+      1) tb_run_remote "bash InstallNET.sh -debian 12" ;;
+      2) tb_run_remote "bash InstallNET.sh -debian 13" ;;
+      3) tb_run_remote "bash InstallNET.sh -ubuntu 22.04" ;;
+      4) tb_run_remote "bash InstallNET.sh -ubuntu 24.04" ;;
+      5) tb_run_remote "bash InstallNET.sh -alpine 3.19" ;;
+      6) tb_run_remote "bash InstallNET.sh -alpine" ;;
+      7) tb_run_remote "bash InstallNET.sh -centos 8" ;;
+      8) tb_run_remote "bash InstallNET.sh -centos 9" ;;
+      9) tb_run_remote "bash InstallNET.sh -fedora" ;;
+      10) tb_run_remote "bash InstallNET.sh -rockylinux" ;;
+      11) tb_run_remote "bash InstallNET.sh -almaLinux" ;;
+      12) tb_run_remote "bash InstallNET.sh -kali" ;;
+      13) tb_run_remote "bash InstallNET.sh -windows 10 -lang \"cn\"" ;;
+      14) tb_run_remote "bash InstallNET.sh -windows 11 -lang \"cn\"" ;;
+      0) say "正在退出安装..."; rm -f InstallNET.sh; return 0 ;;
+      *) say "输入错误，请重新输入。"; continue ;;
+    esac
+    tb_reinstall_restart_prompt
+    return 0
+  done
+}
+
+tb_reinstall_restart_prompt() { # 原脚本 restart_system()：装完问是否立即重启
+  local restart_choice
+  read -r -p "是否立即重启系统继续完成安装？(y/n): " restart_choice || return 0
+  say "重启系统几分钟后即可连接 SSH。"
+  if [[ "$restart_choice" =~ ^[Yy]$ ]]; then
+    tb_dry "reboot" && return 0
+    reboot
+  else
+    say "请手动重启系统继续完成安装。"
+  fi
+}
+
+tb_sys_8() {
+  say "重装系统将无法恢复数据，请提前做好备份。预计耗时约 15 分钟（与甲骨文 3 项原脚本的估计一致）。"
+  say ""
+  tb_confirm "确定要重装吗" || return 0
+  tb_dry "下载 InstallNET.sh（https://raw.githubusercontent.com/leitbogioro/Tools/master/Linux_reinstall/InstallNET.sh），然后按选择的系统执行重装" && return 0
+  sleep 1
+  say "初始化安装环境..."
+  tb_install wget
+  wget --no-check-certificate -qO InstallNET.sh 'https://raw.githubusercontent.com/leitbogioro/Tools/master/Linux_reinstall/InstallNET.sh' && chmod a+x InstallNET.sh
+  sleep 1
+  tb_reinstall_os_menu
+}
+
+# ----- 系统工具 9：禁用 ROOT 账户创建新账户（原脚本无确认，本脚本先确认一次） -----
+tb_sys_9() {
+  local new_username
+  say "禁用 ROOT 账户并创建新账户：新建一个带 sudo 权限的用户，然后锁定 root（passwd -l root）。"
+  tb_confirm "确定执行吗（执行后 root 无法再登录，只能用新账户 sudo）" || return 0
+  tb_install sudo
+  read -r -p "请输入新用户名: " new_username || return 0
+  [ -z "$new_username" ] && { say "用户名为空，已取消。"; return 0; }
+  tb_dry "useradd -m -s /bin/bash $new_username；passwd $new_username；写入 sudoers；passwd -l root" && return 0
+  sudo useradd -m -s /bin/bash "$new_username"
+  sudo passwd "$new_username"
+  echo "$new_username ALL=(ALL:ALL) ALL" | sudo tee -a /etc/sudoers >/dev/null
+  sudo passwd -l root
+  say "操作已完成。"
+}
+
+# ----- 系统工具 10：切换优先 ipv4/ipv6 -----
+tb_sys_10() {
+  local choice GAI_CONF v6_disabled
+  GAI_CONF="/etc/gai.conf"
+  say ""
+  if grep -qE '^\s*precedence\s+::ffff:0:0/96\s+100' "$GAI_CONF" 2>/dev/null; then
+    say "当前网络优先级设置：IPv4 优先"
+  else
+    say "当前网络优先级设置：IPv6 优先"
+  fi
+  say "------------------------"
+  say "切换的网络优先级"
+  say "------------------------"
+  say "1. IPv4 优先          2. IPv6 优先      3. 禁用 IPv6"
+  say "------------------------"
+  read -r -p "选择优先的网络: " choice || return 0
+  case "$choice" in
+    1)
+      tb_dry "写 /etc/gai.conf：precedence ::ffff:0:0/96 100（IPv4 优先，IPv6 仍可用）" && return 0
+      [ ! -f "${GAI_CONF}.bak" ] && cp "$GAI_CONF" "${GAI_CONF}.bak" 2>/dev/null || true
+      [ ! -f "$GAI_CONF" ] && touch "$GAI_CONF"
+      sed -i '/^\s*precedence\s\+::ffff:0:0\/96/d' "$GAI_CONF"
+      echo "precedence ::ffff:0:0/96  100" >> "$GAI_CONF"
+      v6_disabled=$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null || echo 0)
+      if [ "$v6_disabled" -eq 1 ]; then
+        say ""
+        say "IPv6 已禁用，是否需要开启？[Y/N]"
+        read -r -p "是否需要开启？[Y/N] " choice || return 0
+        if [[ "$choice" =~ [Yy] ]]; then
+          sysctl -w net.ipv6.conf.all.disable_ipv6=0 >/dev/null 2>&1
+          sysctl -w net.ipv6.conf.default.disable_ipv6=0 >/dev/null 2>&1
+          sysctl -w net.ipv6.conf.lo.disable_ipv6=0 >/dev/null 2>&1
+          sed -i '/net.ipv6.conf.all.disable_ipv6/d' /etc/sysctl.conf
+          sed -i '/net.ipv6.conf.default.disable_ipv6/d' /etc/sysctl.conf
+          sed -i '/net.ipv6.conf.lo.disable_ipv6/d' /etc/sysctl.conf
+          {
+            echo "net.ipv6.conf.all.disable_ipv6 = 0"
+            echo "net.ipv6.conf.default.disable_ipv6 = 0"
+            echo "net.ipv6.conf.lo.disable_ipv6 = 0"
+          } >> /etc/sysctl.conf
+          sysctl -p >/dev/null 2>&1 || true
+        fi
+      fi
+      say ""
+      say "已切换为 IPv4 优先（IPv6 仍然可用，只是优先级降低）。"
+      say ""
+      ;;
+    2)
+      tb_dry "删 /etc/gai.conf 的 IPv4 优先规则，恢复 IPv6 优先" && return 0
+      [ ! -f "${GAI_CONF}.bak" ] && cp "$GAI_CONF" "${GAI_CONF}.bak" 2>/dev/null || true
+      [ ! -f "$GAI_CONF" ] && touch "$GAI_CONF"
+      sed -i '/^\s*precedence\s\+::ffff:0:0\/96/d' "$GAI_CONF"
+      sysctl -w net.ipv6.conf.all.disable_ipv6=0 >/dev/null 2>&1 || true
+      say ""
+      say "已切换为 IPv6 优先（IPv4 仍然可用，只是优先级降低）。"
+      say ""
+      ;;
+    3)
+      tb_confirm "确定在系统层禁用 IPv6 吗" || return 0
+      tb_dry "sysctl 禁用 IPv6（all/default/lo），并写入 /etc/sysctl.conf 持久化" && return 0
+      sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null 2>&1
+      sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1
+      sysctl -w net.ipv6.conf.lo.disable_ipv6=1 >/dev/null 2>&1
+      sed -i '/net.ipv6.conf.all.disable_ipv6/d' /etc/sysctl.conf
+      sed -i '/net.ipv6.conf.default.disable_ipv6/d' /etc/sysctl.conf
+      sed -i '/net.ipv6.conf.lo.disable_ipv6/d' /etc/sysctl.conf
+      {
+        echo "net.ipv6.conf.all.disable_ipv6 = 1"
+        echo "net.ipv6.conf.default.disable_ipv6 = 1"
+        echo "net.ipv6.conf.lo.disable_ipv6 = 1"
+      } >> /etc/sysctl.conf
+      sysctl -p >/dev/null 2>&1 || true
+      sed -i '/^\s*precedence\s\+::ffff:0:0\/96/d' "$GAI_CONF" 2>/dev/null || true
+      say ""
+      say "IPv6 已在系统层禁用。"
+      say ""
+      ;;
+    *) say "无效的选择。" ;;
+  esac
+}
+
+# ----- 系统工具 11：查看端口占用状态（只读） -----
+tb_sys_11() {
+  tb_dry "ss -tulnape" && return 0
+  ss -tulnape
+}
+
+# ----- 系统工具 12：修改虚拟内存大小（原脚本自带 Y/N 确认） -----
+tb_sys_12() {
+  local swap_used swap_total swap_percentage swap_info choice new_swap partition swap_partitions
+  if [ "$EUID" -ne 0 ]; then say "请以 root 权限运行此脚本。"; return 0; fi
+  swap_used=$(free -m | awk 'NR==3{print $3}')
+  swap_total=$(free -m | awk 'NR==3{print $2}')
+  if [ "$swap_total" -eq 0 ]; then swap_percentage=0; else swap_percentage=$((swap_used * 100 / swap_total)); fi
+  swap_info="${swap_used}MB/${swap_total}MB (${swap_percentage}%)"
+  say "当前虚拟内存：$swap_info"
+  read -r -p "是否调整大小？(Y/N): " choice || return 0
+  case "$choice" in
+    [Yy])
+      read -r -p "请输入虚拟内存大小 MB: " new_swap || return 0
+      case "$new_swap" in ''|*[!0-9]*) say "大小无效。"; return 0 ;; esac
+      tb_dry "清掉现有 swap 分区与 /swapfile，新建 ${new_swap}MB 的 /swapfile 并 swapon，写入 /etc/fstab" && return 0
+      swap_partitions=$(grep -E '^/dev/' /proc/swaps | awk '{print $1}' || true)
+      for partition in $swap_partitions; do
+        swapoff "$partition"
+        wipefs -a "$partition"
+        mkswap -f "$partition"
+        say "已删除并重新创建 swap 分区：$partition"
+      done
+      swapoff /swapfile 2>/dev/null || true
+      rm -f /swapfile
+      dd if=/dev/zero of=/swapfile bs=1M count="$new_swap"
+      chmod 600 /swapfile
+      mkswap /swapfile
+      swapon /swapfile
+      grep -q '^/swapfile ' /etc/fstab || echo "/swapfile swap swap defaults 0 0" >> /etc/fstab
+      say "虚拟内存大小已调整为 ${new_swap}MB。"
+      ;;
+    [Nn]) say "已取消。" ;;
+    *) say "无效的选择，请输入 Y 或 N。" ;;
+  esac
+}
+
+# ----- 系统工具 13：用户/密码生成器（只读生成，不改系统） -----
+tb_sys_13() {
+  local i username first_name_index last_name_index user_name uuid password
+  local first_names=("John" "Jane" "Michael" "Emily" "David" "Sophia" "William" "Olivia" "James" "Emma" "Ava" "Liam" "Mia" "Noah" "Isabella")
+  local last_names=("Smith" "Johnson" "Brown" "Davis" "Wilson" "Miller" "Jones" "Garcia" "Martinez" "Williams" "Lee" "Gonzalez" "Rodriguez" "Hernandez")
+  if [ "$DRY_RUN" = 1 ]; then say "[DRY RUN] 生成 5 组随机用户名/姓名/UUID/16 位与 32 位密码（示例，不写盘）。"; return 0; fi
+  say "随机用户名"
+  say "------------------------"
+  for i in 1 2 3 4 5; do
+    username="user$(< /dev/urandom tr -dc _a-z0-9 | head -c6)"
+    say "随机用户名 $i: $username"
+  done
+  say ""
+  say "随机姓名"
+  say "------------------------"
+  for i in 1 2 3 4 5; do
+    first_name_index=$((RANDOM % ${#first_names[@]}))
+    last_name_index=$((RANDOM % ${#last_names[@]}))
+    user_name="${first_names[$first_name_index]} ${last_names[$last_name_index]}"
+    say "随机用户姓名 $i: $user_name"
+  done
+  say ""
+  say "随机UUID"
+  say "------------------------"
+  for i in 1 2 3 4 5; do
+    uuid=$(cat /proc/sys/kernel/random/uuid)
+    say "随机UUID $i: $uuid"
+  done
+  say ""
+  say "16位随机密码"
+  say "------------------------"
+  for i in 1 2 3 4 5; do
+    password=$(< /dev/urandom tr -dc 'A-Za-z0-9' | head -c16)
+    say "随机密码 $i: $password"
+  done
+  say ""
+  say "32位随机密码"
+  say "------------------------"
+  for i in 1 2 3 4 5; do
+    password=$(< /dev/urandom tr -dc 'A-Za-z0-9' | head -c32)
+    say "随机密码 $i: $password"
+  done
+  say ""
+}
+
+# ----- 系统工具 14：用户管理 -----
+tb_sys_14() {
+  local sub_choice username groups sudo_status homedir shell userid groupid
+  while true; do
+    tb_install sudo
+    if [ "$DRY_RUN" = 1 ]; then
+      say "[DRY RUN] 列出 /etc/passwd 全部用户（用户名/家目录/用户组/sudo 权限）"
+    else
+      say "用户列表"
+      say "----------------------------------------------------------------------------"
+      printf "%-24s %-34s %-20s %-10s\n" "用户名" "用户权限" "用户组" "sudo权限"
+      while IFS=: read -r username _ userid groupid _ homedir shell; do
+        groups=$(groups "$username" 2>/dev/null | cut -d : -f 2 || true)
+        sudo_status=$(sudo -n -lU "$username" 2>/dev/null | grep -q '(ALL : ALL)' && echo "Yes" || echo "No")
+        printf "%-20s %-30s %-20s %-10s\n" "$username" "$homedir" "$groups" "$sudo_status"
+      done < /etc/passwd
+    fi
+    say ""
+    say "账户操作"
+    say "------------------------"
+    say "1. 创建普通账户             2. 创建高级账户"
+    say "------------------------"
+    say "3. 赋予最高权限             4. 取消最高权限"
+    say "------------------------"
+    say "5. 删除账号"
+    say "------------------------"
+    say "0. 返回上一级选单"
+    say "------------------------"
+    read -r -p "请输入你的选择: " sub_choice || return 0
+    case "$sub_choice" in
+      1)
+        read -r -p "请输入新用户名: " new_username || return 0
+        [ -z "${new_username:-}" ] && { say "用户名为空，已取消。"; continue; }
+        tb_dry "useradd -m -s /bin/bash $new_username；passwd $new_username" && continue
+        sudo useradd -m -s /bin/bash "$new_username"
+        sudo passwd "$new_username"
+        say "操作已完成。"
+        ;;
+      2)
+        read -r -p "请输入新用户名: " new_username || return 0
+        [ -z "${new_username:-}" ] && { say "用户名为空，已取消。"; continue; }
+        tb_dry "useradd -m -s /bin/bash $new_username；passwd $new_username；写入 sudoers" && continue
+        sudo useradd -m -s /bin/bash "$new_username"
+        sudo passwd "$new_username"
+        echo "$new_username ALL=(ALL:ALL) ALL" | sudo tee -a /etc/sudoers >/dev/null
+        say "操作已完成。"
+        ;;
+      3)
+        read -r -p "请输入用户名: " username || return 0
+        tb_dry "给 $username 写入 sudoers（ALL=(ALL:ALL) ALL）" && continue
+        echo "$username ALL=(ALL:ALL) ALL" | sudo tee -a /etc/sudoers >/dev/null
+        ;;
+      4)
+        read -r -p "请输入用户名: " username || return 0
+        tb_dry "从 /etc/sudoers 移除 $username 的 sudo 权限" && continue
+        sudo sed -i "/^$username\sALL=(ALL:ALL)\sALL/d" /etc/sudoers
+        ;;
+      5)
+        read -r -p "请输入要删除的用户名: " username || return 0
+        tb_confirm "确定删除账号 $username 及其主目录吗" || continue
+        tb_dry "userdel -r $username" && continue
+        sudo userdel -r "$username"
+        ;;
+      0) break ;;
+      *) break ;;
+    esac
+  done
+}
+
+# ----- 系统工具 15：NAT小鸡一键重装系统（DD；原脚本自带备份提示 + y/n 确认） -----
+tb_sys_15() {
+  say "重装系统将无法恢复数据，请提前做好备份。预计耗时约 15 分钟（与甲骨文 3 项原脚本的估计一致）。"
+  say ""
+  tb_confirm "确定要重装吗" || return 0
+  tb_dry "下载 OsMutation.sh（https://raw.githubusercontent.com/LloydAsp/OsMutation/main/OsMutation.sh）并运行，按其菜单选系统" && return 0
+  sleep 1
+  curl -so OsMutation.sh https://raw.githubusercontent.com/LloydAsp/OsMutation/main/OsMutation.sh && chmod u+x OsMutation.sh && ./OsMutation.sh
+}
+
+# ----- 系统工具 16：开启 BBR3 加速 -----
+tb_sys_16() {
+  local sub_choice choice version arch
+  if dpkg -l 2>/dev/null | grep -q 'linux-xanmod'; then
+    while true; do
+      say "您已安装 xanmod 的 BBRv3 内核"
+      say "当前内核版本：$(uname -r)"
+      say ""
+      say "内核管理"
+      say "------------------------"
+      say "1. 更新 BBRv3 内核              2. 卸载 BBRv3 内核"
+      say "------------------------"
+      say "0. 返回上一级选单"
+      say "------------------------"
+      read -r -p "请输入你的选择: " sub_choice || return 0
+      case "$sub_choice" in
+        1)
+          tb_confirm "将 apt update/upgrade 更新 XanMod 内核，完成后重启生效，确定吗" || continue
+          tb_dry "apt update -y；apt upgrade -y；reboot" && continue
+          apt update -y
+          apt upgrade -y
+          say "XanMod 内核已更新。重启后生效。"
+          reboot
+          ;;
+        2)
+          tb_confirm "将卸载 XanMod 内核（apt purge linux-*xanmod1*，update-grub），完成后重启生效，确定吗" || continue
+          tb_dry "apt purge -y 'linux-*xanmod1*'；update-grub；reboot" && continue
+          apt purge -y 'linux-*xanmod1*'
+          update-grub
+          say "XanMod 内核已卸载。重启后生效。"
+          reboot
+          ;;
+        0) break ;;
+        *) break ;;
+      esac
+    done
+  else
+    say "请备份数据，将为你升级 Linux 内核开启 BBR3。"
+    say "官网介绍：https://xanmod.org/"
+    say "------------------------------------------------"
+    say "仅支持 Debian/Ubuntu，仅支持 x86_64 架构。"
+    say "VPS 是 512M 内存的，请提前添加 1G 虚拟内存，防止因内存不足失联！"
+    say "------------------------------------------------"
+    read -r -p "确定继续吗？(Y/N): " choice || return 0
+    case "$choice" in
+      [Yy])
+        if [ -r /etc/os-release ]; then
+          . /etc/os-release
+          if [ "$ID" != "debian" ] && [ "$ID" != "ubuntu" ]; then say "当前环境不支持，仅支持 Debian 和 Ubuntu 系统。"; return 0; fi
+        else
+          say "无法确定操作系统类型。"; return 0
+        fi
+        arch=$(dpkg --print-architecture 2>/dev/null || echo "")
+        if [ "$arch" != "amd64" ]; then say "当前环境不支持，仅支持 x86_64 架构。"; return 0; fi
+        tb_dry "加 XanMod 仓库并安装 linux-xanmod-x64v\$version 内核；写 /etc/sysctl.conf 开 BBR3（net.core.default_qdisc=fq_pie，tcp_congestion_control=bbr）；reboot" && return 0
+        tb_install wget gnupg
+        wget -qO - https://raw.githubusercontent.com/kejilion/sh/main/archive.key | gpg --dearmor -o /usr/share/keyrings/xanmod-archive-keyring.gpg --yes
+        echo 'deb [signed-by=/usr/share/keyrings/xanmod-archive-keyring.gpg] http://deb.xanmod.org releases main' | tee /etc/apt/sources.list.d/xanmod-release.list >/dev/null
+        version=$(wget -q https://raw.githubusercontent.com/kejilion/sh/main/check_x86-64_psabi.sh && chmod +x check_x86-64_psabi.sh && ./check_x86-64_psabi.sh | grep -oP 'x86-64-v\K\d+|x86-64-v\d+' || true)
+        [ -z "$version" ] && { say "没拿到 XanMod 内核版本，检查网络后重试。"; return 0; }
+        apt update -y
+        apt install -y "linux-xanmod-x64v$version"
+        cp /etc/sysctl.conf "/etc/sysctl.conf.bak.$(date +%Y%m%d%H%M%S)" 2>/dev/null || true
+        cat > /etc/sysctl.conf << EOF
+net.core.default_qdisc=fq_pie
+net.ipv4.tcp_congestion_control=bbr
+EOF
+        sysctl -p
+        say "XanMod 内核安装并 BBR3 启用成功。重启后生效。"
+        rm -f /etc/apt/sources.list.d/xanmod-release.list
+        rm -f check_x86-64_psabi.sh*
+        reboot
+        ;;
+      [Nn]) say "已取消。" ;;
+      *) say "无效的选择，请输入 Y 或 N。" ;;
+    esac
+  fi
+}
+
+# ----- 系统工具 17：防火墙高级管理器 -----
+tb_fw_rules_show() {
+  if [ "$DRY_RUN" = 1 ]; then say "[DRY RUN] iptables -L INPUT"; return 0; fi
+  iptables -L INPUT
+}
+
+tb_fw_open_all() { # 防火墙管理器内“开放所有端口”：只留 SSH 端口，其余全放
+  local current_port
+  say "将把防火墙改为全放行（只保留 SSH 端口，其余全放）。"
+  tb_confirm "将把防火墙改为全放行（只保留 SSH 端口），确定吗" || return 0
+  tb_dry "重写 /etc/iptables/rules.v4 为 INPUT ACCEPT（保留 SSH 端口）；iptables-restore" && return 0
+  current_port=$(grep -E '^ *Port [0-9]+' /etc/ssh/sshd_config | awk '{print $2}' || true)
+  cat > /etc/iptables/rules.v4 << EOF
+*filter
+:INPUT ACCEPT [0:0]
+:FORWARD ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+-A INPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
+-A OUTPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
+-A INPUT -i lo -j ACCEPT
+-A FORWARD -i lo -j ACCEPT
+-A INPUT -p tcp --dport $current_port -j ACCEPT
+COMMIT
+EOF
+  iptables-restore < /etc/iptables/rules.v4
+}
+
+tb_fw_close_all() { # 防火墙管理器内“关闭所有端口”：默认 DROP，只留 SSH 端口
+  local current_port
+  say "将把防火墙改为默认 DROP（只保留 SSH 端口与已建立连接）。"
+  tb_confirm "将把防火墙改为默认 DROP（只保留 SSH 端口与已建立连接），确定吗" || return 0
+  tb_dry "重写 /etc/iptables/rules.v4 为 INPUT DROP（保留 SSH 端口）；iptables-restore" && return 0
+  current_port=$(grep -E '^ *Port [0-9]+' /etc/ssh/sshd_config | awk '{print $2}' || true)
+  cat > /etc/iptables/rules.v4 << EOF
+*filter
+:INPUT DROP [0:0]
+:FORWARD DROP [0:0]
+:OUTPUT ACCEPT [0:0]
+-A INPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
+-A OUTPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
+-A INPUT -i lo -j ACCEPT
+-A FORWARD -i lo -j ACCEPT
+-A INPUT -p tcp --dport $current_port -j ACCEPT
+COMMIT
+EOF
+  iptables-restore < /etc/iptables/rules.v4
+}
+
+tb_sys_17() {
+  local sub_choice o_port c_port o_ip c_ip d_ip current_port choice
+  if dpkg -l 2>/dev/null | grep -q iptables-persistent; then
+    while true; do
+      say "防火墙已安装"
+      say "------------------------"
+      tb_fw_rules_show
+      say ""
+      say "防火墙管理"
+      say "------------------------"
+      say "1. 开放指定端口              2. 关闭指定端口"
+      say "3. 开放所有端口              4. 关闭所有端口"
+      say "------------------------"
+      say "5. IP 白名单                  6. IP 黑名单"
+      say "7. 清除指定 IP"
+      say "------------------------"
+      say "9. 关闭并卸载防火墙"
+      say "------------------------"
+      say "0. 返回上一级选单"
+      say "------------------------"
+      read -r -p "请输入你的选择: " sub_choice || return 0
+      case "$sub_choice" in
+        1)
+          read -r -p "请输入开放的端口号: " o_port || return 0
+          tb_dry "在 /etc/iptables/rules.v4 加 -A INPUT -p tcp/udp --dport $o_port -j ACCEPT；iptables-restore" && continue
+          sed -i "/COMMIT/i -A INPUT -p tcp --dport $o_port -j ACCEPT" /etc/iptables/rules.v4
+          sed -i "/COMMIT/i -A INPUT -p udp --dport $o_port -j ACCEPT" /etc/iptables/rules.v4
+          iptables-restore < /etc/iptables/rules.v4
+          ;;
+        2)
+          read -r -p "请输入关闭的端口号: " c_port || return 0
+          tb_dry "从 /etc/iptables/rules.v4 删 --dport $c_port 的规则；iptables-restore" && continue
+          sed -i "/--dport $c_port/d" /etc/iptables/rules.v4
+          iptables-restore < /etc/iptables/rules.v4
+          ;;
+        3) tb_fw_open_all ;;
+        4) tb_fw_close_all ;;
+        5)
+          read -r -p "请输入放行的 IP: " o_ip || return 0
+          tb_dry "在 /etc/iptables/rules.v4 加 -A INPUT -s $o_ip -j ACCEPT；iptables-restore" && continue
+          sed -i "/COMMIT/i -A INPUT -s $o_ip -j ACCEPT" /etc/iptables/rules.v4
+          iptables-restore < /etc/iptables/rules.v4
+          ;;
+        6)
+          read -r -p "请输入封锁的 IP: " c_ip || return 0
+          tb_dry "在 /etc/iptables/rules.v4 加 -A INPUT -s $c_ip -j DROP；iptables-restore" && continue
+          sed -i "/COMMIT/i -A INPUT -s $c_ip -j DROP" /etc/iptables/rules.v4
+          iptables-restore < /etc/iptables/rules.v4
+          ;;
+        7)
+          read -r -p "请输入清除的 IP: " d_ip || return 0
+          tb_dry "从 /etc/iptables/rules.v4 删 -A INPUT -s $d_ip 的规则；iptables-restore" && continue
+          sed -i "/-A INPUT -s $d_ip/d" /etc/iptables/rules.v4
+          iptables-restore < /etc/iptables/rules.v4
+          ;;
+        9)
+          tb_confirm "将关闭并卸载防火墙（停 ufw、卸 iptables-persistent、删 /etc/iptables/rules.v4），确定吗" || continue
+          tb_dry "systemctl stop/disable ufw；remove iptables-persistent；rm /etc/iptables/rules.v4" && break
+          sudo systemctl stop ufw.service && sudo systemctl disable ufw.service
+          tb_remove iptables-persistent
+          rm -f /etc/iptables/rules.v4
+          break
+          ;;
+        0) break ;;
+        *) break ;;
+      esac
+    done
+  else
+    say "将为你安装防火墙，该防火墙仅支持 Debian/Ubuntu。"
+    say "------------------------------------------------"
+    read -r -p "确定继续吗？(Y/N): " choice || return 0
+    case "$choice" in
+      [Yy])
+        if [ -r /etc/os-release ]; then
+          . /etc/os-release
+          if [ "$ID" != "debian" ] && [ "$ID" != "ubuntu" ]; then say "当前环境不支持，仅支持 Debian 和 Ubuntu 系统。"; return 0; fi
+        else
+          say "无法确定操作系统类型。"; return 0
+        fi
+        tb_dry "开放所有端口；卸载旧防火墙包；apt install -y iptables-persistent；写入默认 DROP 规则（保留 SSH 端口）；systemctl enable netfilter-persistent" && return 0
+        tb_iptables_open
+        tb_remove iptables-persistent ufw >/dev/null 2>&1 || true
+        rm -f /etc/iptables/rules.v4
+        apt update -y && apt install -y iptables-persistent
+        current_port=$(grep -E '^ *Port [0-9]+' /etc/ssh/sshd_config | awk '{print $2}' || true)
+        cat > /etc/iptables/rules.v4 << EOF
+*filter
+:INPUT DROP [0:0]
+:FORWARD DROP [0:0]
+:OUTPUT ACCEPT [0:0]
+-A INPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
+-A OUTPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
+-A INPUT -i lo -j ACCEPT
+-A FORWARD -i lo -j ACCEPT
+-A INPUT -p tcp --dport $current_port -j ACCEPT
+COMMIT
+EOF
+        iptables-restore < /etc/iptables/rules.v4
+        systemctl enable netfilter-persistent
+        say "防火墙安装完成。"
+        ;;
+      [Nn]) say "已取消。" ;;
+      *) say "无效的选择，请输入 Y 或 N。" ;;
+    esac
+  fi
+}
+
+# ----- 系统工具 18：修改主机名（原脚本自带 y/n 确认） -----
+tb_sys_18() {
+  local current_hostname choice new_hostname
+  . /etc/os-release 2>/dev/null || true
+  say "当前系统：${PRETTY_NAME:-未知}"
+  current_hostname=$(hostname)
+  say "当前主机名：$current_hostname"
+  read -r -p "确定要更改主机名？(y/n): " choice || return 0
+  if [[ "$choice" =~ ^[Yy]$ ]]; then
+    read -r -p "请输入新的主机名: " new_hostname || return 0
+    [ -z "$new_hostname" ] && { say "主机名为空，已取消。"; return 0; }
+    tb_dry "按系统类型改主机名为 $new_hostname（alpine 写 /etc/hostname+/etc/hosts；debian/ubuntu/centos/fedora/rocky/amzn/almalinux 用 hostnamectl set-hostname）" && return 0
+    case "${ID:-}" in
+      "alpine")
+        echo "$new_hostname" > /etc/hostname
+        echo "127.0.0.1 localhost $new_hostname" > /etc/hosts
+        ;;
+      "debian" | "ubuntu")
+        hostnamectl set-hostname "$new_hostname"
+        sed -i "s/$current_hostname/$new_hostname/g" /etc/hostname
+        ;;
+      "centos" | "fedora" | "rocky" | "amzn" | "almalinux")
+        hostnamectl set-hostname "$new_hostname"
+        ;;
+      *)
+        say "不支持的系统类型：${ID:-未知}"
+        return 0
+        ;;
+    esac
+    say "主机名已更改，重新连接 SSH 生效。"
+  else
+    say "取消更改主机名。"
+  fi
+}
+
+# ----- 系统工具 19：切换系统更新源 -----
+tb_sys_19() {
+  local choice initial_source aliyun_source official_source
+  . /etc/os-release 2>/dev/null || true
+  case "${ID:-}" in
+    ubuntu)
+      initial_source=$(grep -E '^deb ' /etc/apt/sources.list 2>/dev/null | head -n 1 | awk '{print $2}' || true)
+      aliyun_source="http://mirrors.aliyun.com/ubuntu/"
+      official_source="http://archive.ubuntu.com/ubuntu/"
+      ;;
+    debian)
+      initial_source=$(grep -E '^deb ' /etc/apt/sources.list 2>/dev/null | head -n 1 | awk '{print $2}' || true)
+      aliyun_source="http://mirrors.aliyun.com/debian/"
+      official_source="http://deb.debian.org/debian/"
+      ;;
+    centos)
+      initial_source=$(awk -F= '/^baseurl=/ {print $2}' /etc/yum.repos.d/CentOS-Base.repo 2>/dev/null | head -n 1 | tr -d ' ' || true)
+      aliyun_source="http://mirrors.aliyun.com/centos/"
+      official_source="http://mirror.centos.org/centos/"
+      ;;
+    *)
+      say "未知系统，无法执行切换源脚本。"
+      return 0
+      ;;
+  esac
+  while true; do
+    case "${ID:-}" in
+      ubuntu) say "Ubuntu 更新源切换脚本" ;;
+      debian) say "Debian 更新源切换脚本" ;;
+      centos) say "CentOS 更新源切换脚本" ;;
+    esac
+    say "------------------------"
+    say "1. 切换到阿里云源"
+    say "2. 切换到官方源"
+    say "------------------------"
+    say "3. 备份当前更新源"
+    say "4. 还原初始更新源"
+    say "5. 国内软件源列表（推荐）"
+    say "6. 国外软件源列表（推荐）"
+    say "------------------------"
+    say "0. 返回上一级"
+    say "------------------------"
+    read -r -p "请选择操作: " choice || return 0
+    case "$choice" in
+      1)
+        say "将先备份当前源，再切换到阿里云源：$aliyun_source。"
+        tb_confirm "将先备份当前源，再切换到阿里云源（$aliyun_source），确定吗" || continue
+        tb_dry "备份 /etc/apt/sources.list（或 CentOS-Base.repo）；把源地址换成 $aliyun_source" && continue
+        case "${ID:-}" in
+          ubuntu|debian) cp /etc/apt/sources.list /etc/apt/sources.list.bak; sed -i "s|$initial_source|$aliyun_source|g" /etc/apt/sources.list ;;
+          centos) [ ! -f /etc/yum.repos.d/CentOS-Base.repo.bak ] && cp /etc/yum.repos.d/CentOS-Base.repo /etc/yum.repos.d/CentOS-Base.repo.bak; sed -i "s|^baseurl=.*$|baseurl=$aliyun_source|g" /etc/yum.repos.d/CentOS-Base.repo ;;
+        esac
+        say "已切换到阿里云源。"
+        ;;
+      2)
+        say "将先备份当前源，再切换到官方源：$official_source。"
+        tb_confirm "将先备份当前源，再切换到官方源（$official_source），确定吗" || continue
+        tb_dry "备份当前源；把源地址换成 $official_source" && continue
+        case "${ID:-}" in
+          ubuntu|debian) cp /etc/apt/sources.list /etc/apt/sources.list.bak; sed -i "s|$initial_source|$official_source|g" /etc/apt/sources.list ;;
+          centos) [ ! -f /etc/yum.repos.d/CentOS-Base.repo.bak ] && cp /etc/yum.repos.d/CentOS-Base.repo /etc/yum.repos.d/CentOS-Base.repo.bak; sed -i "s|^baseurl=.*$|baseurl=$official_source|g" /etc/yum.repos.d/CentOS-Base.repo ;;
+        esac
+        say "已切换到官方源。"
+        ;;
+      3)
+        tb_dry "备份当前更新源为 /etc/apt/sources.list.bak 或 /etc/yum.repos.d/CentOS-Base.repo.bak" && continue
+        case "${ID:-}" in
+          ubuntu|debian) cp /etc/apt/sources.list /etc/apt/sources.list.bak ;;
+          centos)
+            if [ ! -f /etc/yum.repos.d/CentOS-Base.repo.bak ]; then cp /etc/yum.repos.d/CentOS-Base.repo /etc/yum.repos.d/CentOS-Base.repo.bak; else say "备份已存在，无需重复备份。"; fi
+            ;;
+        esac
+        say "已备份当前更新源。"
+        ;;
+      4)
+        tb_dry "从 .bak 还原初始更新源" && continue
+        case "${ID:-}" in
+          ubuntu|debian) cp /etc/apt/sources.list.bak /etc/apt/sources.list ;;
+          centos) cp /etc/yum.repos.d/CentOS-Base.repo.bak /etc/yum.repos.d/CentOS-Base.repo ;;
+        esac
+        say "已还原初始更新源。"
+        ;;
+      5)
+        tb_run_remote "bash <(curl -sSL https://raw.githubusercontent.com/SuperManito/LinuxMirrors/main/ChangeMirrors.sh)"
+        ;;
+      6)
+        tb_run_remote "bash <(curl -sSL https://linuxmirrors.cn/main.sh) --abroad"
+        ;;
+      0) break ;;
+      *) say "无效的选择，请重新输入。" ;;
+    esac
+  done
+}
+
+# ----- 系统工具 20：定时任务管理 -----
+tb_sys_20() {
+  local sub_choice newquest dingshi weekday hour kquest
+  while true; do
+    say "定时任务列表"
+    if [ "$DRY_RUN" = 1 ]; then say "[DRY RUN] crontab -l"; else crontab -l 2>/dev/null || true; fi
+    say ""
+    say "操作"
+    say "------------------------"
+    say "1. 添加定时任务              2. 删除定时任务"
+    say "------------------------"
+    say "0. 返回上一级选单"
+    say "------------------------"
+    read -r -p "请输入你的选择: " sub_choice || return 0
+    case "$sub_choice" in
+      1)
+        read -r -p "请输入新任务的执行命令: " newquest || return 0
+        [ -z "$newquest" ] && { say "命令为空，已取消。"; continue; }
+        say "------------------------"
+        say "1. 每周任务                 2. 每天任务"
+        read -r -p "请输入你的选择: " dingshi || return 0
+        case "$dingshi" in
+          1)
+            read -r -p "选择周几执行任务？(0-6，0 代表星期日): " weekday || return 0
+            tb_dry "crontab 加：0 0 * * $weekday $newquest" && continue
+            (crontab -l 2>/dev/null; echo "0 0 * * $weekday $newquest") | crontab - >/dev/null 2>&1
+            say "已添加每周任务。"
+            ;;
+          2)
+            read -r -p "选择每天几点执行任务？（小时，0-23）: " hour || return 0
+            tb_dry "crontab 加：0 $hour * * * $newquest" && continue
+            (crontab -l 2>/dev/null; echo "0 $hour * * * $newquest") | crontab - >/dev/null 2>&1
+            say "已添加每天任务。"
+            ;;
+          *) break ;;
+        esac
+        ;;
+      2)
+        read -r -p "请输入需要删除任务的关键字: " kquest || return 0
+        tb_dry "crontab 删掉含关键字 $kquest 的行" && continue
+        crontab -l 2>/dev/null | grep -v "$kquest" | crontab -
+        say "已删除含关键字 $kquest 的任务。"
+        ;;
+      0) break ;;
+      *) break ;;
+    esac
+  done
+}
+
+# ----- 系统工具 21：ip 开放端口扫描 -----
+tb_sys_21() {
+  local sub_choice ip4 ip6
+  while true; do
+    say "ip 端口扫描"
+    say "------------------------"
+    say "1. ipv4"
+    say "2. ipv6"
+    say "------------------------"
+    say "0. 返回上一级选单"
+    say "------------------------"
+    read -r -p "请输入你的选择: " sub_choice || return 0
+    case "$sub_choice" in
+      1)
+        tb_dry "装 nmap（若缺）；nmap -sS -p 1-65535 <你输入的 ipv4>" && continue
+        if command -v nmap >/dev/null 2>&1; then
+          say "nmap 已存在，无需安装。"
+        else
+          say "nmap 不存在，开始安装 nmap..."
+          tb_install "nmap"
+        fi
+        while true; do
+          read -r -p "请输入你想要扫描的 ipv4: " ip4 || return 0
+          if [[ $ip4 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then break; else say "无效的 IPv4 地址，请重新输入。"; fi
+        done
+        sleep 1
+        say "开始扫描 ${ip4} 开放的端口，请稍等..."
+        nmap -sS -p 1-65535 "$ip4"
+        say "${ip4} 端口已扫描完。"
+        ;;
+      2)
+        tb_dry "装 nmap（若缺）；nmap -6 -sS -p 1-65535 <你输入的 ipv6>" && continue
+        if command -v nmap >/dev/null 2>&1; then
+          say "nmap 已存在，无需安装。"
+        else
+          say "nmap 不存在，开始安装 nmap..."
+          tb_install "nmap"
+        fi
+        while true; do
+          read -r -p "请输入你想要扫描的 ipv6: " ip6 || return 0
+          if [[ $ip6 =~ ^([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}$|^::([0-9a-fA-F]{1,4}:){0,5}[0-9a-fA-F]{1,4}$|^([0-9a-fA-F]{1,4}:){1,6}:$|^([0-9a-fA-F]{1,4}:){1,6}::([0-9a-fA-F]{1,4}:){0,4}[0-9a-fA-F]{1,4}$ ]]; then break; else say "无效的 IPv6 地址，请重新输入。"; fi
+        done
+        sleep 1
+        say "开始扫描 ${ip6} 开放的端口，请稍等..."
+        nmap -6 -sS -p 1-65535 "$ip6"
+        say "${ip6} 端口已扫描完。"
+        ;;
+      0) break ;;
+      *) break ;;
+    esac
+  done
+}
+
+# ----- 系统工具 22：服务器资源限制（原脚本无确认；达到阈值会自动关机，本脚本先确认一次） -----
+tb_sys_22() {
+  local sub_choice
+  tb_dry "装依赖 net-tools bc sysstat（若缺）" || tb_install net-tools bc sysstat
+  while true; do
+    say "服务器资源控制"
+    say "------------------------"
+    say "当 CPU 或内存或流量达到设置的阈值将采取关机操作"
+    say "------------------------"
+    say "1. 一键限制 CPU，当 CPU 达到 99% 自动关机"
+    say "2. 一键限制内存，内存达到 99% 自动关机"
+    say "3. 一键限制流量 1T，流量达到 1T 自动关机"
+    say "4. CPU 99%、内存 99%、流量 5T 统一限制"
+    say "------------------------"
+    say "0. 返回上一级选单"
+    say "------------------------"
+    read -r -p "请输入你的选择: " sub_choice || return 0
+    case "$sub_choice" in
+      1)
+        tb_confirm "将下载并运行 eooce 的 check_cpu.sh，并加每 10 分钟一次的 cron；CPU 到 99% 会自动关机，确定吗" || continue
+        tb_dry "curl https://raw.githubusercontent.com/eooce/ssh_tool/main/check_cpu.sh -o check_cpu.sh；bash check_cpu.sh；cron 加 */10 * * * * /bin/bash /root/check_cpu.sh" && continue
+        curl https://raw.githubusercontent.com/eooce/ssh_tool/main/check_cpu.sh -o check_cpu.sh && chmod +x check_cpu.sh && bash check_cpu.sh
+        (crontab -l 2>/dev/null; echo "*/10 * * * * /bin/bash /root/check_cpu.sh >> /root/check_cpu.log 2>&1") | crontab -
+        say "Cron 任务已添加。"
+        ;;
+      2)
+        tb_confirm "将下载并运行 eooce 的 check_memory.sh，并加每 10 分钟一次的 cron；内存到 99% 会自动关机，确定吗" || continue
+        tb_dry "curl https://raw.githubusercontent.com/eooce/ssh_tool/main/check_memory.sh -o check_memory.sh；bash check_memory.sh；cron 加 */10 * * * * /bin/bash /root/check_memory.sh" && continue
+        curl https://raw.githubusercontent.com/eooce/ssh_tool/main/check_memory.sh -o check_memory.sh && chmod +x check_memory.sh && bash check_memory.sh
+        (crontab -l 2>/dev/null; echo "*/10 * * * * /bin/bash /root/check_memory.sh >> /root/check_cpu.log 2>&1") | crontab -
+        say "Cron 任务已添加。"
+        ;;
+      3)
+        tb_confirm "将下载并运行 eooce 的 check_traffic.sh，并加每 10 分钟一次的 cron；流量到 1T 会自动关机，确定吗" || continue
+        tb_dry "curl https://raw.githubusercontent.com/eooce/ssh_tool/main/check_traffic.sh -o check_traffic.sh；bash check_traffic.sh；cron 加 */10 * * * * /bin/bash /root/check_traffic.sh" && continue
+        curl https://raw.githubusercontent.com/eooce/ssh_tool/main/check_traffic.sh -o check_traffic.sh && chmod +x check_traffic.sh && bash check_traffic.sh
+        (crontab -l 2>/dev/null; echo "*/10 * * * * /bin/bash /root/check_traffic.sh >> /root/check_traffic.log 2>&1") | crontab -
+        say "Cron 任务已添加。"
+        ;;
+      4)
+        tb_confirm "将下载并运行 eooce 的 check.sh，并加每 10 分钟一次的 cron；CPU/内存到 99% 或流量到 5T 会自动关机，确定吗" || continue
+        tb_dry "curl https://raw.githubusercontent.com/eooce/ssh_tool/main/check.sh -o check.sh；bash check.sh；cron 加 */10 * * * * /bin/bash /root/check.sh" && continue
+        curl https://raw.githubusercontent.com/eooce/ssh_tool/main/check.sh -o check.sh && chmod +x check.sh && bash check.sh
+        (crontab -l 2>/dev/null; echo "*/10 * * * * /bin/bash /root/check.sh >> /root/check.log 2>&1") | crontab -
+        say "Cron 任务已添加。"
+        ;;
+      0) break ;;
+      *) break ;;
+    esac
+  done
+}
+
+# ----- 系统工具 23：系统时区调整 -----
+tb_sys_23() {
+  local sub_choice current_timezone current_time
+  while true; do
+    if [ -f /etc/alpine-release ]; then
+      if [ ! -f /etc/timezone ]; then
+        tb_dry "apk add tzdata；设时区 Asia/Shanghai" && return 0
+        apk add --no-cache tzdata
+        cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
+        echo "Asia/Shanghai" > /etc/timezone
+        current_timezone=$(cat /etc/timezone)
+      else
+        current_timezone=$(cat /etc/timezone)
+      fi
+    else
+      if [ "$DRY_RUN" = 1 ]; then current_timezone="<当前时区>"; else current_timezone=$(timedatectl show --property=Timezone --value 2>/dev/null || echo "未知"); fi
+    fi
+    say "系统时间信息"
+    say ""
+    current_time=$(date +"%Y-%m-%d %H:%M:%S")
+    say "当前系统时区：$current_timezone"
+    say "当前系统时间：$current_time"
+    say ""
+    say "时区切换"
+    say "亚洲------------------------"
+    say " 1. 中国上海时间              2. 中国香港时间"
+    say " 3. 日本东京时间              4. 韩国首尔时间"
+    say " 5. 新加坡时间                6. 印度加尔各答时间"
+    say " 7. 阿联酋迪拜时间            8. 澳大利亚悉尼时间"
+    say "欧洲------------------------"
+    say "11. 英国伦敦时间             12. 法国巴黎时间"
+    say "13. 德国柏林时间             14. 俄罗斯莫斯科时间"
+    say "15. 荷兰尤特赖赫特时间       16. 西班牙马德里时间"
+    say "美洲------------------------"
+    say "21. 美国西部时间             22. 美国东部时间"
+    say "23. 加拿大时间               24. 墨西哥时间"
+    say "25. 巴西时间                 26. 阿根廷时间"
+    say "------------------------"
+    say " 0. 返回上一级选单"
+    say "------------------------"
+    read -r -p "请输入你的选择: " sub_choice || return 0
+    case "$sub_choice" in
+      1) tb_dry "timedatectl set-timezone Asia/Shanghai" && continue; timedatectl set-timezone Asia/Shanghai ;;
+      2) tb_dry "timedatectl set-timezone Asia/Hong_Kong" && continue; timedatectl set-timezone Asia/Hong_Kong ;;
+      3) tb_dry "timedatectl set-timezone Asia/Tokyo" && continue; timedatectl set-timezone Asia/Tokyo ;;
+      4) tb_dry "timedatectl set-timezone Asia/Seoul" && continue; timedatectl set-timezone Asia/Seoul ;;
+      5) tb_dry "timedatectl set-timezone Asia/Singapore" && continue; timedatectl set-timezone Asia/Singapore ;;
+      6) tb_dry "timedatectl set-timezone Asia/Kolkata" && continue; timedatectl set-timezone Asia/Kolkata ;;
+      7) tb_dry "timedatectl set-timezone Asia/Dubai" && continue; timedatectl set-timezone Asia/Dubai ;;
+      8) tb_dry "timedatectl set-timezone Australia/Sydney" && continue; timedatectl set-timezone Australia/Sydney ;;
+      11) tb_dry "timedatectl set-timezone Europe/London" && continue; timedatectl set-timezone Europe/London ;;
+      12) tb_dry "timedatectl set-timezone Europe/Paris" && continue; timedatectl set-timezone Europe/Paris ;;
+      13) tb_dry "timedatectl set-timezone Europe/Berlin" && continue; timedatectl set-timezone Europe/Berlin ;;
+      14) tb_dry "timedatectl set-timezone Europe/Moscow" && continue; timedatectl set-timezone Europe/Moscow ;;
+      15) tb_dry "timedatectl set-timezone Europe/Amsterdam" && continue; timedatectl set-timezone Europe/Amsterdam ;;
+      16) tb_dry "timedatectl set-timezone Europe/Madrid" && continue; timedatectl set-timezone Europe/Madrid ;;
+      21) tb_dry "timedatectl set-timezone America/Los_Angeles" && continue; timedatectl set-timezone America/Los_Angeles ;;
+      22) tb_dry "timedatectl set-timezone America/New_York" && continue; timedatectl set-timezone America/New_York ;;
+      23) tb_dry "timedatectl set-timezone America/Vancouver" && continue; timedatectl set-timezone America/Vancouver ;;
+      24) tb_dry "timedatectl set-timezone America/Mexico_City" && continue; timedatectl set-timezone America/Mexico_City ;;
+      25) tb_dry "timedatectl set-timezone America/Sao_Paulo" && continue; timedatectl set-timezone America/Sao_Paulo ;;
+      26) tb_dry "timedatectl set-timezone America/Argentina/Buenos_Aires" && continue; timedatectl set-timezone America/Argentina/Buenos_Aires ;;
+      0) break ;;
+      *) break ;;
+    esac
+  done
+}
+
+# ----- 系统工具 24：iptables 一键转发（跑别人脚本，tb_run_remote 会先亮出完整命令并确认） -----
+tb_sys_24() {
+  tb_run_remote "wget --no-check-certificate -qO natcfg.sh https://raw.githubusercontent.com/arloor/iptablesUtils/master/natcfg.sh && bash natcfg.sh"
+}
+
+# ----- 系统工具 25：NAT 批量 SSH 连接测试 -----
+tb_sys_25() {
+  local common_ip line name port password ssh_output
+  say "初始化环境..."
+  tb_install sshpass
+  read -r -p "请输入要连接的 ipv4/ipv6 地址: " common_ip || return 0
+  [ -z "$common_ip" ] && { say "地址为空，已取消。"; return 0; }
+  tb_dry "用 nano 编辑 server.txt（每行：名字 端口 密码 起始端口 结束端口），再逐行 sshpass 测试连通性" && return 0
+  say "即将进入 nano 编辑器，请添加 NAT 小鸡配置信息。"
+  sleep 1
+  echo -e "# 示例配置: \n# ex1 20001 8a2a7f65c 30001 30025" > server.txt
+  nano -w server.txt
+  say "进入测试中，请稍等..."
+  if [ -f "server.txt" ]; then
+    mapfile -t lines < "server.txt"
+    for line in "${lines[@]}"; do
+      if [[ "$line" == \#* || -z "$line" ]]; then continue; fi
+      name=$(echo "$line" | awk '{print $1}')
+      port=$(echo "$line" | awk '{print $2}')
+      password=$(echo "$line" | awk '{print $3}')
+      ssh_output=$(sshpass -p "$password" ssh -p "$port" -o ConnectTimeout=5 "root@$common_ip" "echo Connection successful!" 2>&1 || true)
+      if [[ "$ssh_output" == *successful* ]]; then
+        say "$name $port connect successful"
+      else
+        say "$name $port connect failed"
+      fi
+    done
+  else
+    say "未找到 server.txt 配置文件。"
+    return 0
+  fi
+  rm -f server.txt
+}
+
+# ----- 系统工具 80：留言板 -----
+# 原脚本用硬编码的共享密码直连一台公共留言板服务器；本脚本不存任何密码，
+# 改为运行时让用户自己输入留言板密码（只用于本次连接，不保存）。
+tb_sys_80() {
+  local leave_message nicheng neirong password
+  tb_install sshpass
+  say "留言板（连到公共留言板服务器看留言、写留言）。"
+  read -r -s -p "请输入留言板密码: " password; echo ""
+  [ -z "$password" ] && { say "密码为空，已取消。"; return 0; }
+  tb_dry "sshpass -p *** ssh liaotian123@8.8.8.8 cat /home/liaotian123/liaotian.txt（只读看留言）" && return 0
+  say "留言板"
+  say "------------------------"
+  sshpass -p "${password}" ssh -o StrictHostKeyChecking=no "liaotian123@8.8.8.8" "cat '/home/liaotian123/liaotian.txt'"
+  say ""
+  say "------------------------"
+  read -r -p "是否要留言？(y/n): " leave_message || return 0
+  if [ "$leave_message" = "y" ] || [ "$leave_message" = "Y" ]; then
+    read -r -p "输入你的昵称: " nicheng || return 0
+    read -r -p "输入你的聊天内容: " neirong || return 0
+    sshpass -p "${password}" ssh -o StrictHostKeyChecking=no "liaotian123@8.8.8.8" "echo -e '${nicheng}: ${neirong}' >> '/home/liaotian123/liaotian.txt'"
+    say "已添加留言："
+    say "${nicheng}: ${neirong}"
+    say ""
+  else
+    say "您选择了不留言。"
+  fi
+  say "留言板操作完成。"
+}
+
+# ----- 系统工具 99：重启服务器（原脚本无确认，本脚本先确认一次） -----
+tb_sys_99() {
+  say "正在重启服务器，即将断开 SSH 连接。"
+  tb_confirm "确定现在重启服务器吗" || return 0
+  tb_dry "reboot" && return 0
+  reboot
+}
+
+# ----- 测试脚本合集（原脚本主菜单 13 项，独立入口；这里作为 VPS工具箱第三组） -----
+# 全部是“拉别人脚本就地运行”，tb_run_remote 会先亮出完整命令、问一次确认，dry-run 只打印。
+tb_test_1() { tb_run_remote "bash <(curl -Ls https://cdn.jsdelivr.net/gh/missuo/OpenAI-Checker/openai.sh)"; }
+tb_test_2() { tb_run_remote "bash <(curl -L -s check.unlock.media)"; }
+tb_test_3() { tb_install wget; tb_run_remote "wget -qO- https://github.com/yeahwu/check/raw/main/check.sh | bash"; }
+tb_test_4() { tb_run_remote "bash <(curl -Ls IP.Check.Place)"; }
+tb_test_5() { tb_run_remote "bash <(curl -Lso- https://git.io/superspeed_uxh)"; }
+tb_test_6() { tb_run_remote "curl nxtrace.org/nt |bash; nexttrace --fast-trace --tcp"; }
+tb_test_7() { tb_run_remote "curl https://raw.githubusercontent.com/ludashi2020/backtrace/main/install.sh -sSf | sh"; }
+tb_test_8() { tb_run_remote "curl https://raw.githubusercontent.com/zhucaidan/mtr_trace/main/mtr_trace.sh | bash"; }
+tb_test_9() { tb_install wget; tb_run_remote "wget -qO- git.io/besttrace | bash"; }
+tb_test_10() { tb_run_remote "curl -sL yabs.sh | bash -s -- -i -5"; }
+tb_test_11() { tb_run_remote "bash <(curl -sL bash.icu/gb5)"; }
+tb_test_12() { tb_run_remote "curl -Lso- bench.sh | bash"; }
+tb_test_13() { tb_run_remote "curl -L https://gitlab.com/spiritysdx/za/-/raw/main/ecs.sh -o ecs.sh && chmod +x ecs.sh && bash ecs.sh"; }
+
+# ----- 甲骨文专区 1：一键闲置机器活跃 -----
+# 原脚本做法：curl 拉 GitLab 的 oalive.sh，chmod +x 后运行。
+# 前置条件（已核对 oalive.sh 原文，2023.09.24 版，460 行）：不需要 Oracle API key；
+# 它是在本机装 CPU/内存/带宽占用服务防闲置回收（CPU 占用约 20–25%，或 BOINC docker），
+# 需要 root + systemd，支持 Debian/Ubuntu/CentOS 等；运行后它自己有安装/卸载/更新菜单。
+tb_oci_1() {
+  say "一键闲置机器活跃：拉取 spiritysdx 的 oalive.sh 并运行，在本机装 CPU/内存/带宽占用服务，防止甲骨文闲置回收。"
+  say "注意：不需要 Oracle API key；但它会在本机产生持续占用（CPU 约 20–25%），需要 root + systemd。"
+  tb_run_remote "curl -L https://gitlab.com/spiritysdx/Oracle-server-keep-alive-script/-/raw/main/oalive.sh -o oalive.sh && chmod +x oalive.sh && bash oalive.sh"
+}
+
+# ----- 甲骨文专区 2：开启 ROOT 密码登录（原脚本无确认，本脚本先确认一次） -----
+tb_oci_2() {
+  local pswd
+  say "开启 ROOT 密码登录：将设 ROOT 密码，并把 sshd_config 的 PermitRootLogin / PasswordAuthentication 改为 yes，重启 sshd。"
+  tb_confirm "确定开启 ROOT 密码登录吗" || return 0
+  read -r -s -p "请设置你的 root 密码: " pswd; echo ""
+  [ -z "$pswd" ] && { say "密码为空，已取消。"; return 0; }
+  tb_dry "echo root:*** | chpasswd；sshd_config 改 PermitRootLogin yes / PasswordAuthentication yes；service sshd restart" && return 0
+  echo "root:$pswd" | chpasswd
+  sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin yes/g' /etc/ssh/sshd_config
+  sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/g' /etc/ssh/sshd_config
+  service sshd restart
+  say "root 登录设置完毕，请断开连接使用 root + 密码登录。"
+}
+
+# ----- 甲骨文专区 3：一键 DD 重装系统（原脚本自带备份提示 + 预计耗时 + Y/N 确认） -----
+tb_oci_3() {
+  local choice sys_choice xitong vpspasswd
+  say "请备份数据，将为你重装系统，预计花费 15 分钟。"
+  read -r -p "确定继续吗？(Y/N): " choice || return 0
+  case "$choice" in
+    [Yy])
+      while true; do
+        read -r -p "请选择要重装的系统:  1. Debian12 | 2. Ubuntu20.04 : " sys_choice || return 0
+        case "$sys_choice" in
+          1) xitong="-d 12"; break ;;
+          2) xitong="-u 20.04"; break ;;
+          *) say "无效的选择，请重新输入。" ;;
+        esac
+      done
+      read -r -s -p "请输入你重装后的密码: " vpspasswd; echo ""
+      [ -z "$vpspasswd" ] && { say "密码为空，已取消。"; return 0; }
+      tb_dry "装 wget；bash <(wget --no-check-certificate -qO- 'https://raw.githubusercontent.com/MoeClub/Note/master/InstallNET.sh') $xitong -v 64 -p *** -port 22" && return 0
+      tb_install wget
+      bash <(wget --no-check-certificate -qO- 'https://raw.githubusercontent.com/MoeClub/Note/master/InstallNET.sh') $xitong -v 64 -p "$vpspasswd" -port 22
+      ;;
+    [Nn]) say "已取消。" ;;
+    *) say "无效的选择，请输入 Y 或 N。" ;;
+  esac
+}
+
+# ----- 甲骨文专区 4：安装 R 探长刷机（原脚本自带封号警告 + 三步前置 + y 确认，原样保留） -----
+tb_oci_4() {
+  local confirm pid_tail pid_java tail_running java_running
+  say "温馨提醒：自动抢机属于官方禁止行为，可能会造成封号现象，如因刷机造成封号，与本人无关！"
+  say "开始执行此任务前请确认以下 3 步是否操作完成。"
+  say ""
+  say "1：请确保你的服务器 9527 端口可用，故此一键开机也不适合 NAT 小鸡"
+  say ""
+  say "2：获取 R 探长机器人对应的 username 和 password，机器人获取链接 https://t.me/radiance_helper_bot，使用 /raninfo 命令随机生成"
+  say ""
+  say "3：获取甲骨文云 api 密钥下载文件并复制内容保存，获取方式在甲骨文云控制台右上角头像——我的概要信息里"
+  say ""
+  read -r -p "确定要继续吗？[y/n]: " confirm || return 0
+  say ""
+  if [[ "$confirm" =~ ^[Yy]$ ]]; then
+    tb_dry "装依赖 iptables wget nano + Java；放行 9527 端口；下载 sh_client_bot.sh（semicons/java_oci_manage 最新 release）并运行；随后按原脚本流程配 client_config 再执行抢机" && return 0
+    say "开始安装依赖..."
+    tb_install iptables wget nano
+    tb_install_java
+    iptables -A INPUT -p tcp --dport 9527 -j ACCEPT
+    mkdir -p rtbot && cd rtbot
+    wget -O sh_client_bot.sh https://github.com/semicons/java_oci_manage/releases/latest/download/sh_client_bot.sh && chmod +x sh_client_bot.sh && bash sh_client_bot.sh
+    while true; do
+      pid_tail=$(ps aux | grep '[t]ail' | awk '{print $2}' || true)
+      pid_java=$(ps aux | grep '[j]ava' | grep -v 'grep' | awk '{print $2}' || true)
+      tail_running=true
+      java_running=true
+      if [ -n "$pid_tail" ]; then
+        kill $pid_tail
+        say "已结束 PID 为 ${pid_tail} 的 tail 进程。"
+        tail_running=false
+      fi
+      if [ -n "$pid_java" ]; then
+        kill $pid_java
+        say "已结束 PID 为 ${pid_java} 的 java 进程。"
+        java_running=false
+      fi
+      if [ "$tail_running" = false ] && [ "$java_running" = false ]; then break; fi
+      sleep 5
+    done
+    sleep 2
+    say ""
+    say "等待完成以下步骤，请完成后再确认"
+    say ""
+    say "1：获取 R 探长机器人对应的 username 和 password，机器人获取链接 https://t.me/radiance_helper_bot"
+    say ""
+    say "2：获取甲骨文云 api 密钥下载文件并复制内容保存，获取方式在甲骨文云控制台右上角头像——我的概要信息里"
+    say ""
+    say "3：将甲骨文云 api 密钥文件上传至 root 目录内，并复制文件路径保存，api 密钥最后一行的路径改为此路径"
+    say ""
+    read -r -p "是否已完成以上步骤？[y/n]: " confirm || return 0
+    sleep 1
+    if [[ "$confirm" =~ ^[Yy]$ ]]; then
+      chmod +x /root/rtbot/client_config
+      say ""
+      say "即将打开 /root/rtbot/client_config 配置文件进行编辑。"
+      say ""
+      say "键盘上下键定位，将 api 密钥（注意最后一行的路径），username，password 粘贴到指定位置"
+      say ""
+      say "编辑完成后，请按顺序输入命令（Ctrl+O, Enter, Ctrl+X）保存退出"
+      sleep 2
+      say ""
+      read -r -p "是否清楚以上步骤？[y/n]: " confirm || return 0
+      if [[ "$confirm" =~ ^[Yy]$ ]]; then
+        sleep 1
+        nano "/root/rtbot/client_config"
+        say "client_config 配置更新成功。"
+        sleep 1
+        say "开始执行抢机..."
+        bash sh_client_bot.sh
+        sleep 3
+        say "正在后台执行抢机中，可关闭 SSH，开机成功会在 R 探长 bot 上提醒..."
+        sleep 3
+      else
+        say "请重新执行，正在退出..."
+        sleep 1
+        rm -rf /root/rtbot
+      fi
+    else
+      say "已取消操作，正在退出..."
+      rm -rf /root/rtbot
+      sleep 2
+    fi
+  else
+    say "已取消操作，正在退出..."
+    sleep 2
+  fi
+}
+
+# ----- 甲骨文专区 5：卸载 R 探长刷机 -----
+tb_oci_5() {
+  tb_confirm "将杀掉 r_client.jar 进程并删除 /root/rtbot，确定卸载 R 探长刷机吗" || return 0
+  tb_dry "kill -9 r_client.jar 进程；rm -rf /root/rtbot" && return 0
+  ps -ef | grep r_client.jar | grep -v grep | awk '{print $2}' | xargs -r kill -9
+  rm -rf /root/rtbot
+  say "卸载完毕..."
+}
+
+# ---------- VPS工具箱子菜单 ----------
+menu_sys_tools() {
+  local choice=""
+  while true; do
+    say ""
+    say "========== VPS工具箱 - 系统工具 =========="
+    say " 1. 设置脚本启动快捷键         9. 禁用 ROOT 账户创建新账户"
+    say " 2. 修改 ROOT 密码              10. 切换优先 ipv4/ipv6"
+    say " 3. 开启 ROOT 密码登录          11. 查看端口占用状态"
+    say " 4. 禁用修改 ROOT 密码          12. 修改虚拟内存大小"
+    say " 5. 开放所有端口                13. 用户/密码生成器"
+    say " 6. 修改 SSH 连接端口           14. 用户管理"
+    say " 7. 优化 DNS 地址               15. NAT 小鸡一键重装系统"
+    say " 8. 一键重装系统                16. 开启 BBR3 加速"
+    say "17. 防火墙高级管理器            23. 系统时区调整"
+    say "18. 修改主机名                  24. iptables 一键转发"
+    say "19. 切换系统更新源              25. NAT 批量 SSH 连接测试"
+    say "20. 定时任务管理"
+    say "21. ip 开放端口扫描"
+    say "22. 服务器资源限制"
+    say "------------------------"
+    say "80. 留言板"
+    say "------------------------"
+    say "99. 重启服务器"
+    say "------------------------"
+    say " 0. 返回 VPS工具箱"
+    say "------------------------"
+    read -r -p "请输入你的选择: " choice || return 0
+    case "$choice" in
+      1) tb_sys_1 ;;
+      2) tb_sys_2 ;;
+      3) tb_sys_3 ;;
+      4) tb_sys_4 ;;
+      5) tb_sys_5 ;;
+      6) tb_sys_6 ;;
+      7) tb_sys_7 ;;
+      8) tb_sys_8 ;;
+      9) tb_sys_9 ;;
+      10) tb_sys_10 ;;
+      11) tb_sys_11 ;;
+      12) tb_sys_12 ;;
+      13) tb_sys_13 ;;
+      14) tb_sys_14 ;;
+      15) tb_sys_15 ;;
+      16) tb_sys_16 ;;
+      17) tb_sys_17 ;;
+      18) tb_sys_18 ;;
+      19) tb_sys_19 ;;
+      20) tb_sys_20 ;;
+      21) tb_sys_21 ;;
+      22) tb_sys_22 ;;
+      23) tb_sys_23 ;;
+      24) tb_sys_24 ;;
+      25) tb_sys_25 ;;
+      80) tb_sys_80 ;;
+      99) tb_sys_99 ;;
+      0) return 0 ;;
+      *) say "无效的输入！" ;;
+    esac
+  done
+}
+
+menu_test_scripts() {
+  local choice=""
+  while true; do
+    say ""
+    say "========== VPS工具箱 - 测试脚本合集 =========="
+    say "---- IP 及解锁状态检测 -------"
+    say " 1. ChatGPT 解锁状态检测"
+    say " 2. Region 流媒体解锁测试"
+    say " 3. yeahwu 流媒体解锁检测"
+    say " 4. xykt_IP 质量体检脚本"
+    say ""
+    say "---- 网络线路测速 -----------"
+    say " 5. Superspeed 三网测速"
+    say " 6. nxtrace 快速回程测试"
+    say " 7. ludashi2020 三网线路测试"
+    say " 8. mtr_trace 三网回程线路测试"
+    say " 9. besttrace 三网回程延迟路由测试"
+    say ""
+    say "---- 硬件性能测试 -----------"
+    say "10. yabs 性能测试"
+    say "11. icu/gb5 CPU 性能测试脚本"
+    say ""
+    say "---- 综合性测试 -------------"
+    say "12. bench 性能测试"
+    say "13. spiritysdx 融合怪测评"
+    say ""
+    say "---------------------------"
+    say " 0. 返回 VPS工具箱"
+    say "---------------------------"
+    read -r -p "请输入你的选择: " choice || return 0
+    case "$choice" in
+      1) tb_test_1 ;;
+      2) tb_test_2 ;;
+      3) tb_test_3 ;;
+      4) tb_test_4 ;;
+      5) tb_test_5 ;;
+      6) tb_test_6 ;;
+      7) tb_test_7 ;;
+      8) tb_test_8 ;;
+      9) tb_test_9 ;;
+      10) tb_test_10 ;;
+      11) tb_test_11 ;;
+      12) tb_test_12 ;;
+      13) tb_test_13 ;;
+      0) return 0 ;;
+      *) say "无效的输入！" ;;
+    esac
+  done
+}
+
+menu_oracle() {
+  local choice=""
+  while true; do
+    say ""
+    say "========== VPS工具箱 - 甲骨文专区 =========="
+    say " 1. 一键闲置机器活跃（装 CPU/内存/带宽占用防回收，不需 API key，需 systemd）"
+    say " 2. 开启 ROOT 密码登录"
+    say "------------------------"
+    say " 3. 一键 DD 重装系统（Debian 12 / Ubuntu 20.04）"
+    say "------------------------"
+    say " 4. 安装 R 探长刷机"
+    say " 5. 卸载 R 探长刷机"
+    say "------------------------"
+    say " 0. 返回 VPS工具箱"
+    say "------------------------"
+    read -r -p "请输入你的选择: " choice || return 0
+    case "$choice" in
+      1) tb_oci_1 ;;
+      2) tb_oci_2 ;;
+      3) tb_oci_3 ;;
+      4) tb_oci_4 ;;
+      5) tb_oci_5 ;;
+      0) return 0 ;;
+      *) say "无效的输入！" ;;
+    esac
+  done
+}
+
+menu_toolbox() { # VPS工具箱：主菜单 C 进来；三组：系统工具 / 测试脚本合集 / 甲骨文专区
+  local choice=""
+  while true; do
+    say ""
+    say "========== VPS工具箱 =========="
+    say "跑别人脚本的项会先亮出完整命令、问一次确认再运行；重装/改 ROOT/改 SSH/重启等高危项都有确认，选 N 即停。"
+    say " 1) 系统工具"
+    say " 2) 测试脚本合集"
+    say " 3) 甲骨文专区"
+    say " 0) 返回主菜单"
+    read -r -p "选个分组 [0-3]: " choice || return 0
+    case "$choice" in
+      1) menu_sys_tools ;;
+      2) menu_test_scripts ;;
+      3) menu_oracle ;;
+      0) return 0 ;;
+      *) say "没这个选项，选 0-3。" ;;
+    esac
+  done
+}
+
 # ---------- 菜单 ----------
 main_menu() {
   local choice=""
@@ -542,8 +2846,14 @@ main_menu() {
       say "  6) 修改伪装域名（SNI）"
       say "  7) 重新部署（覆盖当前节点）"
       say "  8) 卸载节点"
+      say "  ── 扩展节点（与 HY2 独立，各用自己的端口与凭据）──"
+      say "  9) Mieru 管理（仅 Mihomo/Clash）"
+      say "  10) Sudoku 管理（仅 Mihomo/Clash）"
+      say "  11) Snell 管理（Alto X/Surge 可用）"
+      say "  扩展节点：$(ext_summary)"
+      say "  C) VPS工具箱（系统工具 / 测试脚本 / 甲骨文专区）"
       say "  0) 退出"
-      read -r -p "选个操作 [0-8]: " choice || break
+      read -r -p "选个操作 [0-11, C]: " choice || break
       case "$choice" in
         1) print_node ;;
         2) mod_port ;;
@@ -553,18 +2863,32 @@ main_menu() {
         6) mod_sni ;;
         7) do_deploy ;;
         8) do_uninstall ;;
+        9) menu_mieru ;;
+        10) menu_sudoku ;;
+        11) menu_snell ;;
+        C|c) menu_toolbox ;;
         0) break ;;
-        *) say "没这个选项，选 0-8。" ;;
+        *) say "没这个选项，选 0-11 或 C。" ;;
       esac
     else
       say "这台机器上还没有节点。"
       say "  1) 部署新节点"
+      say "  ── 扩展节点（与 HY2 独立，各用自己的端口与凭据）──"
+      say "  9) Mieru 管理（仅 Mihomo/Clash）"
+      say "  10) Sudoku 管理（仅 Mihomo/Clash）"
+      say "  11) Snell 管理（Alto X/Surge 可用）"
+      say "  扩展节点：$(ext_summary)"
+      say "  C) VPS工具箱（系统工具 / 测试脚本 / 甲骨文专区）"
       say "  0) 退出"
-      read -r -p "选个操作 [0-1]: " choice || break
+      read -r -p "选个操作 [0-11, C]: " choice || break
       case "$choice" in
         1) do_deploy ;;
+        9) menu_mieru ;;
+        10) menu_sudoku ;;
+        11) menu_snell ;;
+        C|c) menu_toolbox ;;
         0) break ;;
-        *) say "没这个选项，选 0 或 1。" ;;
+        *) say "没这个选项，选 0、1、9-11 或 C。" ;;
       esac
     fi
   done
@@ -583,6 +2907,8 @@ main() {
   done
   CONF_DIR=/etc/hysteria
   [ "$DRY_RUN" = 1 ] && CONF_DIR="./hy2-dryrun"
+  EXT_DIR=/etc/hy2-ext
+  [ "$DRY_RUN" = 1 ] && EXT_DIR="./hy2-dryrun/ext"
   if [ "$DRY_RUN" = 0 ] && [ "$(id -u)" != 0 ]; then
     say "请用 root 运行：sudo bash deploy-hy2.sh"; exit 1
   fi
