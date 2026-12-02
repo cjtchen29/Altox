@@ -3,7 +3,7 @@
 #   部署新节点、查看当前节点、改主端口 / 跳跃端口 / 混淆密码 / 证书 / 伪装域名、卸载
 #   扩展节点（菜单 9/10/11）：同一台机器上另起 Mieru / Sudoku / Snell 节点，
 #   各用自己的端口与凭据（Snell 可用 Alto X/Surge；Mieru、Sudoku 只能用 Mihomo/Clash）
-#   VPS工具箱（菜单 C）：系统工具 / 测试脚本合集 / 甲骨文专区（见“VPS工具箱”一节）。
+#   VPS工具箱（菜单 12）：系统工具 / 测试脚本合集 / 甲骨文专区（见“VPS工具箱”一节）。
 #   扩展状态存在 /etc/hy2-ext/（dry-run 时在 ./hy2-dryrun/ext/）；HY2 流程与菜单项 1-8 不动。
 # 适用：Ubuntu / Debian（含 Oracle 云）；需要 root（--dry-run 除外）
 # 用法：
@@ -15,7 +15,13 @@ set -euo pipefail
 
 DRY_RUN=0
 
-say() { printf '%s\n' "$*"; }
+say() { # 终端输出绿色；管道/重定向时无颜色码（不影响 dry-run 逐字节比对）
+  if [ -t 1 ]; then printf '\033[32m%s\033[0m\n' "$*"; else printf '%s\n' "$*"; fi
+}
+nav_88() { # nav_88 <输入>：88 则完全退出脚本，否则返回 0
+  if [ "$1" = "88" ]; then say "退出。"; exit 0; fi
+  return 0
+}
 ask() { # ask "提示" "默认值" -> 输出用户输入或默认值
   local prompt="$1" def="$2" ans
   if [ -n "$def" ]; then
@@ -874,7 +880,9 @@ menu_mieru() {
     say "  4) 修改密码"
     say "  5) 卸载"
     say "  0) 返回"
-    read -r -p "选个操作 [0-5]: " choice || break
+    say " 88) 完全退出"
+    read -r -p "选个操作 [0-5, 88]: " choice || break
+    nav_88 "$choice"
     case "$choice" in
       1) print_mieru ;;
       2) deploy_mieru ;;
@@ -882,7 +890,7 @@ menu_mieru() {
       4) mod_mieru_pass ;;
       5) uninstall_mieru ;;
       0) break ;;
-      *) say "没这个选项，选 0-5。" ;;
+      *) say "没这个选项，选 0-5 或 88。" ;;
     esac
   done
 }
@@ -1092,7 +1100,9 @@ menu_sudoku() {
     say "  4) 重新生成 key"
     say "  5) 卸载"
     say "  0) 返回"
-    read -r -p "选个操作 [0-5]: " choice || break
+    say " 88) 完全退出"
+    read -r -p "选个操作 [0-5, 88]: " choice || break
+    nav_88 "$choice"
     case "$choice" in
       1) print_sudoku ;;
       2) deploy_sudoku ;;
@@ -1100,7 +1110,7 @@ menu_sudoku() {
       4) mod_sudoku_key ;;
       5) uninstall_sudoku ;;
       0) break ;;
-      *) say "没这个选项，选 0-5。" ;;
+      *) say "没这个选项，选 0-5 或 88。" ;;
     esac
   done
 }
@@ -1282,7 +1292,9 @@ menu_snell() {
     say "  4) 修改 PSK"
     say "  5) 卸载"
     say "  0) 返回"
-    read -r -p "选个操作 [0-5]: " choice || break
+    say " 88) 完全退出"
+    read -r -p "选个操作 [0-5, 88]: " choice || break
+    nav_88 "$choice"
     case "$choice" in
       1) print_snell ;;
       2) deploy_snell ;;
@@ -1290,7 +1302,7 @@ menu_snell() {
       4) mod_snell_psk ;;
       5) uninstall_snell ;;
       0) break ;;
-      *) say "没这个选项，选 0-5。" ;;
+      *) say "没这个选项，选 0-5 或 88。" ;;
     esac
   done
 }
@@ -1306,7 +1318,7 @@ ext_summary() { # 一行汇总三个扩展节点的状态（只读 meta，不探
   printf '%s' "$out"
 }
 
-# ---------- VPS工具箱（主菜单快捷键 C） ----------
+# ---------- VPS工具箱（主菜单 12） ----------
 # 来源：eooce/ssh_tool（本地只读分析 ~/workspace/suoha-analysis/ssh_tool.eooce.com，
 # 6978 行；只读，未执行原脚本）。做法按原脚本复现：命令是明文，按原样复现方法；
 # 跑别人脚本的项按原样调同一个地址，不换源、不改逻辑。
@@ -1388,8 +1400,9 @@ tb_install_java() { # 按原脚本 install_java()：装 openjdk-17
 tb_sys_1() {
   local key upper lower target
   say "给 deploy-hy2.sh 设一个单字母快捷键（在 /usr/local/bin 下建软链）。"
-  read -r -p "请输入你需要设置的快捷按键（单个字母）: " key || return 0
-  [ -z "$key" ] && { say "你似乎什么也没输入。"; return 0; }
+  say "C 就是本脚本的快捷键：直接回车默认设成 c，以后在终端输 c 就进脚本；也可以改输别的字母。"
+  read -r -p "请输入你需要设置的快捷按键（单个字母，直接回车默认 c）: " key || return 0
+  [ -z "$key" ] && key="c"
   case "$key" in
     [a-zA-Z]) : ;;
     *) say "请输入单个大写或小写字母。"; return 0 ;;
@@ -1528,8 +1541,10 @@ tb_reinstall_os_menu() { # $1=InstallNET.sh 参数前缀：重装 OS 选择菜�
     say "13. 安装 Windows-10          14. 安装 Windows-11"
     say "-----------------------------------------------"
     say "0. 取消安装"
+    say "88. 完全退出"
     say "---------------------"
-    read -r -p "请输入你的选择: " sub_choice || return 0
+    read -r -p "请输入你的选择 [0-14, 88]: " sub_choice || return 0
+    nav_88 "$sub_choice"
     case "$sub_choice" in
       1) tb_run_remote "bash InstallNET.sh -debian 12" ;;
       2) tb_run_remote "bash InstallNET.sh -debian 13" ;;
@@ -1549,7 +1564,6 @@ tb_reinstall_os_menu() { # $1=InstallNET.sh 参数前缀：重装 OS 选择菜�
       *) say "输入错误，请重新输入。"; continue ;;
     esac
     tb_reinstall_restart_prompt
-    return 0
   done
 }
 
@@ -1789,8 +1803,10 @@ tb_sys_14() {
     say "5. 删除账号"
     say "------------------------"
     say "0. 返回上一级选单"
+    say "88. 完全退出"
     say "------------------------"
-    read -r -p "请输入你的选择: " sub_choice || return 0
+    read -r -p "请输入你的选择 [0-5, 88]: " sub_choice || return 0
+    nav_88 "$sub_choice"
     case "$sub_choice" in
       1)
         read -r -p "请输入新用户名: " new_username || return 0
@@ -1854,8 +1870,10 @@ tb_sys_16() {
       say "1. 更新 BBRv3 内核              2. 卸载 BBRv3 内核"
       say "------------------------"
       say "0. 返回上一级选单"
+      say "88. 完全退出"
       say "------------------------"
-      read -r -p "请输入你的选择: " sub_choice || return 0
+      read -r -p "请输入你的选择 [0-2, 88]: " sub_choice || return 0
+      nav_88 "$sub_choice"
       case "$sub_choice" in
         1)
           tb_confirm "将 apt update/upgrade 更新 XanMod 内核，完成后重启生效，确定吗" || continue
@@ -1987,8 +2005,10 @@ tb_sys_17() {
       say "9. 关闭并卸载防火墙"
       say "------------------------"
       say "0. 返回上一级选单"
+      say "88. 完全退出"
       say "------------------------"
-      read -r -p "请输入你的选择: " sub_choice || return 0
+      read -r -p "请输入你的选择 [0-7, 9, 88]: " sub_choice || return 0
+      nav_88 "$sub_choice"
       case "$sub_choice" in
         1)
           read -r -p "请输入开放的端口号: " o_port || return 0
@@ -2151,8 +2171,10 @@ tb_sys_19() {
     say "6. 国外软件源列表（推荐）"
     say "------------------------"
     say "0. 返回上一级"
+    say "88. 完全退出"
     say "------------------------"
-    read -r -p "请选择操作: " choice || return 0
+    read -r -p "请选择操作 [0-6, 88]: " choice || return 0
+    nav_88 "$choice"
     case "$choice" in
       1)
         say "将先备份当前源，再切换到阿里云源：$aliyun_source。"
@@ -2216,15 +2238,18 @@ tb_sys_20() {
     say "1. 添加定时任务              2. 删除定时任务"
     say "------------------------"
     say "0. 返回上一级选单"
+    say "88. 完全退出"
     say "------------------------"
-    read -r -p "请输入你的选择: " sub_choice || return 0
+    read -r -p "请输入你的选择 [0-2, 88]: " sub_choice || return 0
+    nav_88 "$sub_choice"
     case "$sub_choice" in
       1)
         read -r -p "请输入新任务的执行命令: " newquest || return 0
         [ -z "$newquest" ] && { say "命令为空，已取消。"; continue; }
         say "------------------------"
         say "1. 每周任务                 2. 每天任务"
-        read -r -p "请输入你的选择: " dingshi || return 0
+        read -r -p "请输入你的选择 [1-2, 88]: " dingshi || return 0
+        nav_88 "$dingshi"
         case "$dingshi" in
           1)
             read -r -p "选择周几执行任务？(0-6，0 代表星期日): " weekday || return 0
@@ -2263,8 +2288,10 @@ tb_sys_21() {
     say "2. ipv6"
     say "------------------------"
     say "0. 返回上一级选单"
+    say "88. 完全退出"
     say "------------------------"
-    read -r -p "请输入你的选择: " sub_choice || return 0
+    read -r -p "请输入你的选择 [0-2, 88]: " sub_choice || return 0
+    nav_88 "$sub_choice"
     case "$sub_choice" in
       1)
         tb_dry "装 nmap（若缺）；nmap -sS -p 1-65535 <你输入的 ipv4>" && continue
@@ -2275,9 +2302,12 @@ tb_sys_21() {
           tb_install "nmap"
         fi
         while true; do
-          read -r -p "请输入你想要扫描的 ipv4: " ip4 || return 0
+          read -r -p "请输入你想要扫描的 ipv4（0 返回，88 退出）: " ip4 || return 0
+          nav_88 "$ip4"
+          if [ "$ip4" = "0" ]; then ip4=""; break; fi
           if [[ $ip4 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then break; else say "无效的 IPv4 地址，请重新输入。"; fi
         done
+        [ -z "$ip4" ] && continue
         sleep 1
         say "开始扫描 ${ip4} 开放的端口，请稍等..."
         nmap -sS -p 1-65535 "$ip4"
@@ -2292,9 +2322,12 @@ tb_sys_21() {
           tb_install "nmap"
         fi
         while true; do
-          read -r -p "请输入你想要扫描的 ipv6: " ip6 || return 0
+          read -r -p "请输入你想要扫描的 ipv6（0 返回，88 退出）: " ip6 || return 0
+          nav_88 "$ip6"
+          if [ "$ip6" = "0" ]; then ip6=""; break; fi
           if [[ $ip6 =~ ^([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}$|^::([0-9a-fA-F]{1,4}:){0,5}[0-9a-fA-F]{1,4}$|^([0-9a-fA-F]{1,4}:){1,6}:$|^([0-9a-fA-F]{1,4}:){1,6}::([0-9a-fA-F]{1,4}:){0,4}[0-9a-fA-F]{1,4}$ ]]; then break; else say "无效的 IPv6 地址，请重新输入。"; fi
         done
+        [ -z "$ip6" ] && continue
         sleep 1
         say "开始扫描 ${ip6} 开放的端口，请稍等..."
         nmap -6 -sS -p 1-65535 "$ip6"
@@ -2321,8 +2354,10 @@ tb_sys_22() {
     say "4. CPU 99%、内存 99%、流量 5T 统一限制"
     say "------------------------"
     say "0. 返回上一级选单"
+    say "88. 完全退出"
     say "------------------------"
-    read -r -p "请输入你的选择: " sub_choice || return 0
+    read -r -p "请输入你的选择 [0-4, 88]: " sub_choice || return 0
+    nav_88 "$sub_choice"
     case "$sub_choice" in
       1)
         tb_confirm "将下载并运行 eooce 的 check_cpu.sh，并加每 10 分钟一次的 cron；CPU 到 99% 会自动关机，确定吗" || continue
@@ -2397,8 +2432,10 @@ tb_sys_23() {
     say "25. 巴西时间                 26. 阿根廷时间"
     say "------------------------"
     say " 0. 返回上一级选单"
+    say "88. 完全退出"
     say "------------------------"
-    read -r -p "请输入你的选择: " sub_choice || return 0
+    read -r -p "请输入你的选择 [0-8, 11-16, 21-26, 88]: " sub_choice || return 0
+    nav_88 "$sub_choice"
     case "$sub_choice" in
       1) tb_dry "timedatectl set-timezone Asia/Shanghai" && continue; timedatectl set-timezone Asia/Shanghai ;;
       2) tb_dry "timedatectl set-timezone Asia/Hong_Kong" && continue; timedatectl set-timezone Asia/Hong_Kong ;;
@@ -2694,8 +2731,10 @@ menu_sys_tools() {
     say "99. 重启服务器"
     say "------------------------"
     say " 0. 返回 VPS工具箱"
+    say "88. 完全退出"
     say "------------------------"
-    read -r -p "请输入你的选择: " choice || return 0
+    read -r -p "请输入你的选择 [0-25, 80, 99, 88]: " choice || return 0
+    nav_88 "$choice"
     case "$choice" in
       1) tb_sys_1 ;;
       2) tb_sys_2 ;;
@@ -2758,8 +2797,10 @@ menu_test_scripts() {
     say ""
     say "---------------------------"
     say " 0. 返回 VPS工具箱"
+    say "88. 完全退出"
     say "---------------------------"
-    read -r -p "请输入你的选择: " choice || return 0
+    read -r -p "请输入你的选择 [0-13, 88]: " choice || return 0
+    nav_88 "$choice"
     case "$choice" in
       1) tb_test_1 ;;
       2) tb_test_2 ;;
@@ -2794,8 +2835,10 @@ menu_oracle() {
     say " 5. 卸载 R 探长刷机"
     say "------------------------"
     say " 0. 返回 VPS工具箱"
+    say "88. 完全退出"
     say "------------------------"
-    read -r -p "请输入你的选择: " choice || return 0
+    read -r -p "请输入你的选择 [0-5, 88]: " choice || return 0
+    nav_88 "$choice"
     case "$choice" in
       1) tb_oci_1 ;;
       2) tb_oci_2 ;;
@@ -2808,7 +2851,7 @@ menu_oracle() {
   done
 }
 
-menu_toolbox() { # VPS工具箱：主菜单 C 进来；三组：系统工具 / 测试脚本合集 / 甲骨文专区
+menu_toolbox() { # VPS工具箱：主菜单 12 进来；三组：系统工具 / 测试脚本合集 / 甲骨文专区
   local choice=""
   while true; do
     say ""
@@ -2818,13 +2861,15 @@ menu_toolbox() { # VPS工具箱：主菜单 C 进来；三组：系统工具 / �
     say " 2) 测试脚本合集"
     say " 3) 甲骨文专区"
     say " 0) 返回主菜单"
-    read -r -p "选个分组 [0-3]: " choice || return 0
+    say "88) 完全退出"
+    read -r -p "选个分组 [0-3, 88]: " choice || return 0
+    nav_88 "$choice"
     case "$choice" in
       1) menu_sys_tools ;;
       2) menu_test_scripts ;;
       3) menu_oracle ;;
       0) return 0 ;;
-      *) say "没这个选项，选 0-3。" ;;
+      *) say "没这个选项，选 0-3 或 88。" ;;
     esac
   done
 }
@@ -2835,7 +2880,7 @@ main_menu() {
   while true; do
     load_state
     say ""
-    say "========== Hysteria2 节点管理 =========="
+    say "========== 节点管理器 =========="
     if [ "$HAS_NODE" = 1 ]; then
       say "当前节点：$PORT 端口，跳跃 ${HOP_RANGE:-未开启}，SNI $SNI"
       say "  1) 查看当前节点"
@@ -2851,9 +2896,11 @@ main_menu() {
       say "  10) Sudoku 管理（仅 Mihomo/Clash）"
       say "  11) Snell 管理（Alto X/Surge 可用）"
       say "  扩展节点：$(ext_summary)"
-      say "  C) VPS工具箱（系统工具 / 测试脚本 / 甲骨文专区）"
+      say "  12) VPS工具箱（系统工具 / 测试脚本 / 甲骨文专区）"
       say "  0) 退出"
-      read -r -p "选个操作 [0-11, C]: " choice || break
+      say " 88) 完全退出"
+      read -r -p "选个操作 [0-12, 88]: " choice || break
+      nav_88 "$choice"
       case "$choice" in
         1) print_node ;;
         2) mod_port ;;
@@ -2866,9 +2913,9 @@ main_menu() {
         9) menu_mieru ;;
         10) menu_sudoku ;;
         11) menu_snell ;;
-        C|c) menu_toolbox ;;
+        12) menu_toolbox ;;
         0) break ;;
-        *) say "没这个选项，选 0-11 或 C。" ;;
+        *) say "没这个选项，选 0-12 或 88。" ;;
       esac
     else
       say "这台机器上还没有节点。"
@@ -2878,17 +2925,19 @@ main_menu() {
       say "  10) Sudoku 管理（仅 Mihomo/Clash）"
       say "  11) Snell 管理（Alto X/Surge 可用）"
       say "  扩展节点：$(ext_summary)"
-      say "  C) VPS工具箱（系统工具 / 测试脚本 / 甲骨文专区）"
+      say "  12) VPS工具箱（系统工具 / 测试脚本 / 甲骨文专区）"
       say "  0) 退出"
-      read -r -p "选个操作 [0-11, C]: " choice || break
+      say " 88) 完全退出"
+      read -r -p "选个操作 [0-12, 88]: " choice || break
+      nav_88 "$choice"
       case "$choice" in
         1) do_deploy ;;
         9) menu_mieru ;;
         10) menu_sudoku ;;
         11) menu_snell ;;
-        C|c) menu_toolbox ;;
+        12) menu_toolbox ;;
         0) break ;;
-        *) say "没这个选项，选 0、1、9-11 或 C。" ;;
+        *) say "没这个选项，选 0、1、9-12 或 88。" ;;
       esac
     fi
   done
