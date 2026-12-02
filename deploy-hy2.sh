@@ -9,6 +9,7 @@
 # 用法：
 #   bash deploy-hy2.sh              # 菜单（有节点就管理，没节点先部署）；一键拉取也这样跑：
 #   bash <(curl -fsSL https://raw.githubusercontent.com/cjtchen29/Altox/main/deploy-hy2.sh)
+#   首次进菜单会自动保存到 /usr/local/bin/deploy-hy2.sh 并建 c/C 软链，下次直接输 c 即可。
 #   bash deploy-hy2.sh --deploy     # 跳过菜单，直接部署新节点
 #   bash deploy-hy2.sh --dry-run    # 演练部署：只生成证书和配置到 ./hy2-dryrun，不改系统
 set -euo pipefail
@@ -21,6 +22,55 @@ say() { # 终端输出绿色；管道/重定向时无颜色码（不影响 dry-r
 nav_88() { # nav_88 <输入>：88 则完全退出脚本，否则返回 0
   if [ "$1" = "88" ]; then say "退出。"; exit 0; fi
   return 0
+}
+
+# ---------- 首次运行自保存 ----------
+# 无参进菜单前跑一次：把脚本存到 $SELF_INSTALL_DIR/deploy-hy2.sh（默认 /usr/local/bin），
+# 建 c/C 软链，下次终端直接输 c 就进节点管理器。已装好则静默跳过。
+# --deploy / --dry-run 不走这里；任何一步失败都只提示一行、继续进菜单，绝不中断脚本。
+# 测试可用环境变量覆盖：SELF_INSTALL_DIR、SELF_INSTALL_URL。
+self_install() {
+  local dir url target src tmp
+  dir="${SELF_INSTALL_DIR:-/usr/local/bin}"
+  url="${SELF_INSTALL_URL:-https://raw.githubusercontent.com/cjtchen29/Altox/main/deploy-hy2.sh}"
+  target="$dir/deploy-hy2.sh"
+  # 已装好（c 指向已保存的脚本文件）：静默跳过，什么都不做
+  if [ -f "$target" ] && [ -L "$dir/c" ] && [ "$(readlink -f "$dir/c" 2>/dev/null || true)" = "$target" ]; then
+    return 0
+  fi
+  # c 已存在且指向别的东西：不覆盖，只提示
+  if [ -e "$dir/c" ] && [ "$(readlink -f "$dir/c" 2>/dev/null || true)" != "$target" ]; then
+    say "快捷键 c 已存在且指向别处，未覆盖；请手动处理后再运行一次。"; return 0
+  fi
+  # 默认目录需要 root（测试用 SELF_INSTALL_DIR 覆盖时不查 root，只查目录可写）
+  if [ "$dir" = "/usr/local/bin" ] && [ "$(id -u 2>/dev/null || echo 1)" != "0" ]; then
+    say "当前不是 root，无法自动保存；用 sudo 运行一次即可保存，下次直接输 c。"; return 0
+  fi
+  [ -d "$dir" ] || { say "安装目录 $dir 不存在，未自动保存。"; return 0; }
+  [ -w "$dir" ] || { say "安装目录 $dir 不可写，未自动保存。"; return 0; }
+  if [ ! -f "$target" ]; then
+    src="${BASH_SOURCE[0]:-}"
+    case "$src" in
+      /dev/fd/*) # 一键命令管道拉取：从规范地址下载保存
+        command -v curl >/dev/null 2>&1 || { say "缺少 curl，无法自动保存；装好 curl 后再运行一次即可。"; return 0; }
+        tmp="$target.tmp.$$"
+        curl -fsSL "$url" -o "$tmp" 2>/dev/null || { rm -f "$tmp" 2>/dev/null || true; say "下载脚本失败，未自动保存；下次运行时会再试。"; return 0; }
+        mv "$tmp" "$target" 2>/dev/null || { rm -f "$tmp" 2>/dev/null || true; say "保存脚本失败，未自动保存；下次运行时会再试。"; return 0; }
+        ;;
+      *)
+        if [ -n "$src" ] && [ -f "$src" ]; then # 本地文件：直接复制自身
+          cp "$src" "$target" 2>/dev/null || { say "保存脚本失败，未自动保存；下次运行时会再试。"; return 0; }
+        else
+          say "无法确定脚本来源，未自动保存。"; return 0
+        fi
+        ;;
+    esac
+    chmod +x "$target" 2>/dev/null || true
+  fi
+  ln -sf "$target" "$dir/c" 2>/dev/null || { say "创建快捷键 c 失败，未自动保存。"; return 0; }
+  ln -sf "$target" "$dir/C" 2>/dev/null || true
+  hash -r >/dev/null 2>&1 || true
+  say "已保存，下次直接输 c 即可进节点管理器。"
 }
 ask() { # ask "提示" "默认值" -> 输出用户输入或默认值
   local prompt="$1" def="$2" ans
@@ -1399,8 +1449,8 @@ tb_install_java() { # 按原脚本 install_java()：装 openjdk-17
 # ----- 系统工具 1：设置脚本启动快捷键 -----
 tb_sys_1() {
   local key upper lower target
-  say "给 deploy-hy2.sh 设一个单字母快捷键（在 /usr/local/bin 下建软链）。"
-  say "C 就是本脚本的快捷键：直接回车默认设成 c，以后在终端输 c 就进脚本；也可以改输别的字母。"
+  say "首次运行已自动保存，c 就是默认快捷键：以后在终端输 c 就进脚本；这里只用于改换别的字母。"
+  say "也可以改输别的字母（在 /usr/local/bin 下建软链）。"
   read -r -p "请输入你需要设置的快捷按键（单个字母，直接回车默认 c）: " key || return 0
   [ -z "$key" ] && key="c"
   case "$key" in
@@ -2966,6 +3016,7 @@ main() {
   if [ "$DRY_RUN" = 1 ] || [ "$do_deploy_flag" = 1 ]; then
     do_deploy
   else
+    self_install || true
     main_menu
   fi
 }
