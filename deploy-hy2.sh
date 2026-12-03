@@ -328,6 +328,8 @@ ufw_del_range() {
 
 restart_service() {
   [ "$DRY_RUN" = 1 ] && return 0
+  # 配置/证书是 root 写的 600，服务跑在 hysteria 用户下：重启前先把属主还给 hysteria，否则读不到配置直接 failed（2026-12-03 凤凰城事故）。
+  chown -R hysteria:hysteria "$CONF_DIR" 2>/dev/null || true
   systemctl restart hysteria-server 2>/dev/null || systemctl enable --now hysteria-server 2>/dev/null || true
   sleep 1
 }
