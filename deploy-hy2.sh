@@ -888,6 +888,10 @@ ext_mieru_write_config() { # 写 $EXT_DIR/mieru.json（上游格式：portBindin
     {
       "port": ${MI_PORT},
       "protocol": "TCP"
+    },
+    {
+      "port": ${MI_PORT},
+      "protocol": "UDP"
     }
   ],
   "users": [
@@ -931,7 +935,7 @@ ext_mieru_apply() { # 启动/应用 mita 配置并确认监听；返回 0 成功
 
 deploy_mieru() {
   say "========== Mieru (mita) 部署 =========="
-  say "注意：Mieru 节点只能用于 Mihomo / Clash 客户端，Alto X 和 Surge 不支持。"
+  say "注意：Mieru 节点可用于 Mihomo / Clash 与 Alto X（0.9.284+），Surge 不支持。"
   load_state
   local new_port
   new_port=$(ask_ext_port "Mieru 监听端口" "$(rand_port)") || return 0
@@ -978,7 +982,7 @@ print_mieru() {
   say "    multiplexing: MULTIPLEXING_LOW"
   say "    handshake-mode: HANDSHAKE_STANDARD"
   say ""
-  say "仅 Mihomo / Clash 可用；Alto X 和 Surge 不支持 Mieru。"
+  say "Mihomo / Clash 与 Alto X（0.9.284+）可用；Surge 不支持 Mieru。"
   return 0
 }
 
@@ -3082,7 +3086,7 @@ main_menu() {
       say "  8) 卸载节点"
       say ""
       say "  ── 扩展节点（与 HY2 独立，各用自己的端口与凭据）──"
-      say "  9) Mieru 管理（仅 Mihomo/Clash）"
+      say "  9) Mieru 管理（Mihomo/Clash、Alto X）"
       say "  10) Sudoku 管理（仅 Mihomo/Clash）"
       say "  11) Snell 管理（Alto X/Surge 可用）"
       say "  扩展节点：$(ext_summary)"
@@ -3112,7 +3116,7 @@ main_menu() {
       say "  1) 部署新节点"
       say ""
       say "  ── 扩展节点（与 HY2 独立，各用自己的端口与凭据）──"
-      say "  9) Mieru 管理（仅 Mihomo/Clash）"
+      say "  9) Mieru 管理（Mihomo/Clash、Alto X）"
       say "  10) Sudoku 管理（仅 Mihomo/Clash）"
       say "  11) Snell 管理（Alto X/Surge 可用）"
       say "  扩展节点：$(ext_summary)"
