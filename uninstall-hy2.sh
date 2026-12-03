@@ -3,7 +3,8 @@
 # 只删 deploy-hy2.sh 装的东西，不动系统其他东西：
 #   1. 停掉并禁用 hysteria-server，删它的 systemd 服务文件
 #   2. 删 /etc/hysteria（config.yaml、证书、私钥——是你自己提供的证书，也只删这里的副本）
-#   3. 删 iptables 里指向主端口的 DNAT 跳跃规则 + 对应的 INPUT 放行规则
+#   3. 删 iptables 里指向主端口的 DNAT 跳跃规则 + 对应的 INPUT 放行规则，
+#      以及 ip6tables 里指向主端口的 REDIRECT 跳跃规则 + 对应的 INPUT 放行规则
 #   4. 删 ufw 里对应的放行规则（如果 ufw 在用）
 #   5. 删 hy2-iptables.service（开机恢复规则的服务），重存规则文件
 #   6. 删 /usr/local/bin/hysteria 和 hysteria 系统用户
@@ -61,7 +62,7 @@ say "主端口：$PORT"
 say "将要删除："
 say "  1. hysteria-server 服务（停掉 + 禁用 + 删服务文件）"
 say "  2. /etc/hysteria 整个目录（config.yaml、证书、私钥）"
-say "  3. iptables 里所有 --to-destination :$PORT 的 DNAT 跳跃规则，及对应的 INPUT 放行规则"
+say "  3. iptables 里所有 --to-destination :$PORT 的 DNAT 跳跃规则，及对应的 INPUT 放行规则；ip6tables 里所有 --to-ports $PORT 的 REDIRECT 跳跃规则，及对应的 INPUT 放行规则"
 say "  4. ufw 里对应的放行规则（如果 ufw 在用）"
 say "  5. hy2-iptables.service（开机恢复规则的服务），并重存规则文件"
 say "  6. /usr/local/bin/hysteria 和 hysteria 系统用户"
@@ -130,6 +131,51 @@ EOF
   fi
 else
   say "没装 iptables，跳过防火墙规则清理。"
+fi
+
+# ---------- 3b. ip6tables：按 --to-ports PORT 找到 REDIRECT 跳跃规则，逐条删 ----------
+IP6_DELETED=0
+if command -v ip6tables >/dev/null 2>&1; then
+  # 先收集所有指向主端口的 REDIRECT 规则（整行），再逐条删；同时记下它们的 --dport
+  DPORTS6=""
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    dport=$(printf '%s' "$line" | sed -n 's/.*--dport \([0-9:]*\).*/\1/p')
+    [ -n "$dport" ] && DPORTS6="$DPORTS6 $dport"
+    spec="${line#-A PREROUTING }"
+    if [ "$DRY_RUN" = 1 ]; then
+      say "[DRY RUN] 删 v6 REDIRECT 规则：ip6tables -t nat -D PREROUTING $spec"
+    else
+      # shellcheck disable=SC2086
+      ip6tables -t nat -D PREROUTING $spec 2>/dev/null && IP6_DELETED=1 || true
+    fi
+  done <<EOF
+$(ip6tables -t nat -S PREROUTING 2>/dev/null | grep -E -- "--to-ports ${PORT}$" || true)
+EOF
+  # INPUT 放行规则：跳跃段的每个 dport + 主端口，有就删（可能有重复，循环删干净）
+  for d in $DPORTS6 "$PORT"; do
+    [ -z "$d" ] && continue
+    if [ "$DRY_RUN" = 1 ]; then
+      say "[DRY RUN] 删 v6 INPUT 放行：ip6tables -D INPUT -p udp --dport $d -j ACCEPT（如果存在）"
+    else
+      while ip6tables -C INPUT -p udp --dport "$d" -j ACCEPT 2>/dev/null; do
+        ip6tables -D INPUT -p udp --dport "$d" -j ACCEPT 2>/dev/null || break
+        IP6_DELETED=1
+      done
+    fi
+  done
+  # 持久化：删过规则才重存；优先 netfilter-persistent，否则重写 rules.v6
+  if [ "$IP6_DELETED" = 1 ]; then
+    if [ "$DRY_RUN" = 1 ]; then
+      say "[DRY RUN] 重存 ip6tables 规则（netfilter-persistent save，或 ip6tables-save > /etc/iptables/rules.v6）"
+    elif command -v netfilter-persistent >/dev/null 2>&1; then
+      netfilter-persistent save 2>/dev/null || true
+    elif [ -f /etc/iptables/rules.v6 ]; then
+      ip6tables-save > /etc/iptables/rules.v6 2>/dev/null || true
+    fi
+  fi
+else
+  say "没装 ip6tables，跳过 v6 防火墙规则清理。"
 fi
 
 # ---------- 4. ufw ----------

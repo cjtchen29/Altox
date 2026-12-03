@@ -137,6 +137,14 @@ ipt_dnat_lines() { # 打印所有指向 :$PORT 的 DNAT 规则行
   command -v iptables >/dev/null 2>&1 || return 0
   iptables -t nat -S PREROUTING 2>/dev/null | grep -E -- "--to-destination :${PORT}$" || true
 }
+has_ipv6() { # 本机有没有全局 IPv6 地址（有才加 v6 转发规则）
+  command -v ip >/dev/null 2>&1 || return 1
+  ip -6 addr show scope global up 2>/dev/null | grep -q 'inet6 '
+}
+ip6t_redirect_lines() { # 打印所有指向 :$PORT 的 v6 REDIRECT 规则行
+  command -v ip6tables >/dev/null 2>&1 || return 0
+  ip6tables -t nat -S PREROUTING 2>/dev/null | grep -E -- "--to-ports ${PORT}$" || true
+}
 ipt_rule_dport() { printf '%s' "$1" | sed -n 's/.*--dport \([0-9:]*\).*/\1/p'; }
 ipt_rule_iface() { printf '%s' "$1" | sed -n 's/.*-i \([^ ]*\).*/\1/p'; }
 
@@ -238,34 +246,76 @@ apply_hopping() { # 按 HOP_RANGE / PORT / IFACE 加 DNAT + INPUT 放行
   iptables -C INPUT -p udp --dport "$PORT" -j ACCEPT 2>/dev/null \
     || iptables -A INPUT -p udp --dport "$PORT" -j ACCEPT 2>/dev/null \
     || say "警告：主端口放行规则添加失败：UDP $PORT，请检查端口是否合法。"
+  # IPv6：同一段跳跃在 v6 上也要转发。2026-12-03 凤凰城教训：只建 v4 DNAT 时，
+  # 条目里一填 IPv6，客户端就走 v6 跳跃端口，全是死的，节点连不上。
+  # v6 不用 DNAT（--to-destination 要写死 IPv6 地址，而地址会变），用 REDIRECT，
+  # 意思一样：进来的跳跃端口包交给本机 :$PORT。没 v6 地址或没 ip6tables 就跳过。
+  if has_ipv6 && command -v ip6tables >/dev/null 2>&1; then
+    IFS=';'
+    for item in $HOP_RANGE; do
+      IFS="$old_ifs"
+      [ -z "$item" ] && continue
+      dport="${item//-/:}"
+      ip6tables -t nat -C PREROUTING -i "$IFACE" -p udp --dport "$dport" -j REDIRECT --to-ports "$PORT" 2>/dev/null \
+        || ip6tables -t nat -A PREROUTING -i "$IFACE" -p udp --dport "$dport" -j REDIRECT --to-ports "$PORT" 2>/dev/null \
+        || say "警告：v6 跳跃转发规则添加失败：$dport -> :$PORT，请检查端口是否合法。"
+      ip6tables -C INPUT -p udp --dport "$dport" -j ACCEPT 2>/dev/null \
+        || ip6tables -A INPUT -p udp --dport "$dport" -j ACCEPT
+      IFS=';'
+    done
+    IFS="$old_ifs"
+    ip6tables -C INPUT -p udp --dport "$PORT" -j ACCEPT 2>/dev/null \
+      || ip6tables -A INPUT -p udp --dport "$PORT" -j ACCEPT 2>/dev/null \
+      || say "警告：v6 主端口放行规则添加失败：UDP $PORT，请检查端口是否合法。"
+  fi
   return 0
 }
 
 clear_hopping() { # 删掉所有指向 :$PORT 的 DNAT 规则 + 对应跳跃段的 INPUT 放行（主端口的放行保留）
   if [ "$DRY_RUN" = 1 ]; then say "[DRY RUN] 清掉指向 :$PORT 的跳跃规则（跳过）"; return 0; fi
-  command -v iptables >/dev/null 2>&1 || return 0
-  local line spec dport dports=""
-  while IFS= read -r line; do
-    [ -z "$line" ] && continue
-    dport=$(ipt_rule_dport "$line")
-    [ -n "$dport" ] && dports="$dports $dport"
-    spec="${line#-A PREROUTING }"
-    # shellcheck disable=SC2086
-    iptables -t nat -D PREROUTING $spec 2>/dev/null || true
-  done <<EOF
+  local line spec dport dports="" line6 spec6 dport6 dports6="" d6
+  if command -v iptables >/dev/null 2>&1; then
+    while IFS= read -r line; do
+      [ -z "$line" ] && continue
+      dport=$(ipt_rule_dport "$line")
+      [ -n "$dport" ] && dports="$dports $dport"
+      spec="${line#-A PREROUTING }"
+      # shellcheck disable=SC2086
+      iptables -t nat -D PREROUTING $spec 2>/dev/null || true
+    done <<EOF
 $(ipt_dnat_lines)
 EOF
-  local d
-  for d in $dports; do
-    [ -z "$d" ] && continue
-    while iptables -C INPUT -p udp --dport "$d" -j ACCEPT 2>/dev/null; do
-      iptables -D INPUT -p udp --dport "$d" -j ACCEPT 2>/dev/null || break
+    local d
+    for d in $dports; do
+      [ -z "$d" ] && continue
+      while iptables -C INPUT -p udp --dport "$d" -j ACCEPT 2>/dev/null; do
+        iptables -D INPUT -p udp --dport "$d" -j ACCEPT 2>/dev/null || break
+      done
     done
-  done
+  fi
+  # IPv6：同理删掉指向 :$PORT 的 REDIRECT 规则 + 对应跳跃段的 INPUT 放行
+  if command -v ip6tables >/dev/null 2>&1; then
+    while IFS= read -r line6; do
+      [ -z "$line6" ] && continue
+      dport6=$(ipt_rule_dport "$line6")
+      [ -n "$dport6" ] && dports6="$dports6 $dport6"
+      spec6="${line6#-A PREROUTING }"
+      # shellcheck disable=SC2086
+      ip6tables -t nat -D PREROUTING $spec6 2>/dev/null || true
+    done <<EOF
+$(ip6t_redirect_lines)
+EOF
+    for d6 in $dports6; do
+      [ -z "$d6" ] && continue
+      while ip6tables -C INPUT -p udp --dport "$d6" -j ACCEPT 2>/dev/null; do
+        ip6tables -D INPUT -p udp --dport "$d6" -j ACCEPT 2>/dev/null || break
+      done
+    done
+  fi
   return 0
 }
 
-persist_iptables() { # 持久化当前 iptables 规则：优先 netfilter-persistent，否则写 rules.v4 + 开机恢复服务
+persist_iptables() { # 持久化当前 iptables 规则：优先 netfilter-persistent，否则写 rules.v4/v6 + 开机恢复服务
   if [ "$DRY_RUN" = 1 ]; then say "[DRY RUN] 跳过 iptables 持久化"; return 0; fi
   command -v iptables >/dev/null 2>&1 || return 0
   if command -v netfilter-persistent >/dev/null 2>&1; then
@@ -275,6 +325,9 @@ persist_iptables() { # 持久化当前 iptables 规则：优先 netfilter-persis
   else
     mkdir -p /etc/iptables
     iptables-save > /etc/iptables/rules.v4
+    # v6 规则也要存下来，否则重启后 v6 跳跃转发就没了（2026-12-03 凤凰城：包被卸掉后
+    # netfilter-persistent 处于 masked，rules.v6 是 0 字节，重启会丢规则）
+    if command -v ip6tables-save >/dev/null 2>&1; then ip6tables-save > /etc/iptables/rules.v6 2>/dev/null || true; fi
     if [ ! -f /etc/systemd/system/hy2-iptables.service ]; then
       cat > /etc/systemd/system/hy2-iptables.service <<'EOF'
 [Unit]
@@ -284,6 +337,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/sbin/iptables-restore /etc/iptables/rules.v4
+ExecStart=/sbin/ip6tables-restore /etc/iptables/rules.v6
 RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
@@ -534,6 +588,25 @@ EOF
     done
     iptables -C INPUT -p udp --dport "$new" -j ACCEPT 2>/dev/null \
       || iptables -A INPUT -p udp --dport "$new" -j ACCEPT 2>/dev/null || true
+    # IPv6：主端口变了，REDIRECT 的 --to-ports 也要跟着改（REDIRECT 没有 --to-destination 可改）
+    if command -v ip6tables >/dev/null 2>&1; then
+      while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        spec="${line#-A PREROUTING }"
+        # shellcheck disable=SC2086
+        ip6tables -t nat -D PREROUTING $spec 2>/dev/null || true
+        newspec=$(printf '%s' "$spec" | sed "s/--to-ports ${old}$/--to-ports ${new}/")
+        # shellcheck disable=SC2086
+        ip6tables -t nat -A PREROUTING $newspec 2>/dev/null || true
+      done <<EOF
+$(ip6t_redirect_lines)
+EOF
+      while ip6tables -C INPUT -p udp --dport "$old" -j ACCEPT 2>/dev/null; do
+        ip6tables -D INPUT -p udp --dport "$old" -j ACCEPT 2>/dev/null || break
+      done
+      ip6tables -C INPUT -p udp --dport "$new" -j ACCEPT 2>/dev/null \
+        || ip6tables -A INPUT -p udp --dport "$new" -j ACCEPT 2>/dev/null || true
+    fi
     persist_iptables
     ufw_del "$old"; ufw_allow "$new"
   fi
