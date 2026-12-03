@@ -83,6 +83,29 @@ ask() { # ask "提示" "默认值" -> 输出用户输入或默认值
   fi
 }
 rand_hex() { openssl rand -hex 12; }
+valid_port() { # 1-65535 的整数（84498 这类超范围端口会让 hysteria 起不来、DNAT 加不上）
+  case "$1" in ''|*[!0-9]*) return 1;; esac
+  [ "${#1}" -gt 5 ] && return 1
+  (( 10#$1 >= 1 && 10#$1 <= 65535 ))
+}
+valid_hop_range() { # 分号分隔，每段是单个端口或 lo-hi，两端 1-65535 且 lo<=hi
+  local range="$1" item lo hi
+  [ -n "$range" ] || return 1
+  local old_ifs="$IFS"; IFS=';'
+  for item in $range; do
+    IFS="$old_ifs"
+    case "$item" in
+      *-*) lo="${item%%-*}"; hi="${item##*-}" ;;
+      *) lo="$item"; hi="$item" ;;
+    esac
+    valid_port "$lo" || { IFS="$old_ifs"; return 1; }
+    valid_port "$hi" || { IFS="$old_ifs"; return 1; }
+    (( 10#$lo <= 10#$hi )) || { IFS="$old_ifs"; return 1; }
+    IFS=';'
+  done
+  IFS="$old_ifs"
+  return 0
+}
 
 # ---------- 状态 ----------
 # 节点状态来自三处：/etc/hysteria/config.yaml（端口/密码/混淆/SNI/证书路径）、
@@ -156,6 +179,10 @@ public_ip() { # 优先 IPv4：手机/家庭网络未必有 IPv6，节点行用 I
   curl -4 -fsSL --max-time 8 https://ip.sb 2>/dev/null || curl -fsSL --max-time 8 https://ip.sb 2>/dev/null || echo "<你的服务器公网 IP>"
 }
 
+public_ip6() { # 本机有 IPv6 出口时返回公网 IPv6，没有返回空
+  curl -6 -fsSL --max-time 8 https://ip.sb 2>/dev/null || true
+}
+
 cert_pin() {
   [ -f "$CERT_FILE" ] || { printf ''; return 0; }
   openssl x509 -in "$CERT_FILE" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f' || true
@@ -201,14 +228,16 @@ apply_hopping() { # 按 HOP_RANGE / PORT / IFACE 加 DNAT + INPUT 放行
     [ -z "$item" ] && continue
     dport="${item//-/:}"
     iptables -t nat -C PREROUTING -i "$IFACE" -p udp --dport "$dport" -j DNAT --to-destination ":$PORT" 2>/dev/null \
-      || iptables -t nat -A PREROUTING -i "$IFACE" -p udp --dport "$dport" -j DNAT --to-destination ":$PORT"
+      || iptables -t nat -A PREROUTING -i "$IFACE" -p udp --dport "$dport" -j DNAT --to-destination ":$PORT" 2>/dev/null \
+      || say "警告：跳跃 DNAT 规则添加失败：$dport -> :$PORT，请检查端口是否合法。"
     iptables -C INPUT -p udp --dport "$dport" -j ACCEPT 2>/dev/null \
       || iptables -A INPUT -p udp --dport "$dport" -j ACCEPT
     IFS=';'
   done
   IFS="$old_ifs"
   iptables -C INPUT -p udp --dport "$PORT" -j ACCEPT 2>/dev/null \
-    || iptables -A INPUT -p udp --dport "$PORT" -j ACCEPT
+    || iptables -A INPUT -p udp --dport "$PORT" -j ACCEPT 2>/dev/null \
+    || say "警告：主端口放行规则添加失败：UDP $PORT，请检查端口是否合法。"
   return 0
 }
 
@@ -307,10 +336,12 @@ restart_service() {
 print_node() {
   load_state
   if [ "$HAS_NODE" = 0 ]; then say "这台机器上还没有部署过节点。"; return 0; fi
-  local pin host status interval_note=""
+  local pin host host6 status interval_note=""
   pin=$(cert_pin)
   host=$(public_ip)
+  host6=$(public_ip6)
   [ "$DRY_RUN" = 1 ] && host="<你的服务器公网 IP>"
+  [ "$DRY_RUN" = 1 ] && host6="<你的服务器 IPv6>"
   if command -v systemctl >/dev/null 2>&1; then
     status=$(systemctl is-active hysteria-server.service 2>/dev/null || true)
     [ -z "$status" ] && status="未知"
@@ -319,7 +350,8 @@ print_node() {
   say ""
   say "========== 当前节点 =========="
   say "服务状态：$status"
-  say "服务器：$host:$PORT"
+  say "服务器 IPv4：$host:$PORT"
+  if [ -n "$host6" ]; then say "服务器 IPv6：[$host6]:$PORT"; else say "服务器 IPv6：无（本机没有 IPv6 出口）"; fi
   say "认证密码：$AUTH_PASS"
   if [ -n "$OBFS_PASS" ]; then say "混淆：salamander，混淆密码：$OBFS_PASS"; else say "混淆：未开启"; fi
   if [ -n "$HOP_RANGE" ]; then say "端口跳跃：$HOP_RANGE，间隔 ${HOP_INTERVAL:-30} 秒$interval_note（主端口 $PORT 将被忽略）"; else say "端口跳跃：未开启"; fi
@@ -332,9 +364,17 @@ print_node() {
   line="$line, pinSHA256=$pin"
   [ -n "$HOP_RANGE" ] && line="$line, port-hopping=$HOP_RANGE, port-hopping-interval=${HOP_INTERVAL:-30}"
   say "$line"
+  if [ -n "$host6" ]; then
+    local line6="hy2 = hysteria2, [$host6], $PORT, password=$AUTH_PASS, sni=$SNI, skip-cert-verify=true"
+    [ -n "$OBFS_PASS" ] && line6="$line6, obfs=salamander, obfs-password=$OBFS_PASS"
+    line6="$line6, pinSHA256=$pin"
+    [ -n "$HOP_RANGE" ] && line6="$line6, port-hopping=$HOP_RANGE, port-hopping-interval=${HOP_INTERVAL:-30}"
+    say "$line6"
+  fi
   say ""
   say "--- 官方客户端 YAML（测试用）---"
   say "server: $host:$PORT"
+  if [ -n "$host6" ]; then say "server（IPv6 时改成）：[$host6]:$PORT"; fi
   say "auth: $AUTH_PASS"
   say "tls:"
   say "  sni: $SNI"
@@ -348,24 +388,34 @@ print_node() {
   say ""
   say "--- Alto X 填法 ---"
   say "在节点编辑器里：服务器 $host，端口 $PORT，密码 $AUTH_PASS，SNI $SNI，跳过证书校验开。"
+  if [ -n "$host6" ]; then say "IPv6 也能用：服务器填 [$host6]（带方括号），其他一样。"; fi
   if [ -n "$OBFS_PASS" ]; then say "混淆类型填 salamander，混淆密码填上面那个。"; fi
   if [ -n "$HOP_RANGE" ]; then say "跳端口填 $HOP_RANGE（0.9.278 起生效，之前版本只保存不跳）。"; fi
   say ""
   say "--- 防火墙提醒 ---"
   say "云厂商安全组（Oracle 是 VCN 安全列表）也要放行 UDP $PORT"
   [ -n "$HOP_RANGE" ] && say "和跳跃范围 UDP $HOP_RANGE（注意是 UDP，不是 TCP）"
+  if [ -n "$host6" ]; then say "IPv6 走的话，安全列表里再加一条 ::/0 UDP $PORT（跳跃范围同理）"; fi
   return 0
 }
 
 # ---------- 部署 ----------
 do_deploy() {
   say "========== Hysteria2 一键部署 =========="
-  PORT=$(ask "主端口（HY2 监听端口）" "443")
+  while :; do
+    PORT=$(ask "主端口（HY2 监听端口）" "443")
+    valid_port "$PORT" && break
+    say "端口必须是 1-65535 的数字，$PORT 不合法，请重新输入。"
+  done
   local hop_ask="Y"
   HOP_RANGE=""; HOP_INTERVAL=30
   hop_ask=$(ask "开启端口跳跃？(Y/n)" "Y")
   if [ "$hop_ask" != "n" ] && [ "$hop_ask" != "N" ]; then
-    HOP_RANGE=$(ask "跳跃范围（分号分隔，如 20000-50000 或 1234;5000-6000）" "20000-50000")
+    while :; do
+      HOP_RANGE=$(ask "跳跃范围（分号分隔，如 20000-50000 或 1234;5000-6000）" "20000-50000")
+      valid_hop_range "$HOP_RANGE" && break
+      say "跳跃范围不合法：每段要是 1-65535 内的端口或区间（如 20000-50000），请重新输入。"
+    done
     HOP_INTERVAL=$(ask "跳跃间隔（秒，客户端轮换周期）" "30")
   fi
   local obfs_ask="Y"
@@ -460,6 +510,10 @@ mod_port() {
   if [ "$HAS_NODE" = 0 ]; then say "还没部署节点。"; return 0; fi
   local old="$PORT" new="" line spec newspec
   new=$(ask "新主端口" "$PORT")
+  while ! valid_port "$new"; do
+    say "端口必须是 1-65535 的数字，$new 不合法，请重新输入。"
+    new=$(ask "新主端口" "$PORT")
+  done
   [ "$new" = "$old" ] && { say "没变。"; return 0; }
   if [ "$DRY_RUN" = 0 ] && command -v iptables >/dev/null 2>&1; then
     while IFS= read -r line; do
@@ -497,6 +551,10 @@ mod_hopping() {
   else
     new_range=$(ask "跳跃范围（分号分隔，如 20000-50000；留空=不开启）" "20000-50000")
   fi
+  while [ -n "$new_range" ] && ! valid_hop_range "$new_range"; do
+    say "跳跃范围不合法：每段要是 1-65535 内的端口或区间（如 20000-50000），请重新输入（留空=关闭跳跃）。"
+    new_range=$(ask "跳跃范围（分号分隔，如 20000-50000；留空=关闭跳跃）" "")
+  done
   [ -n "$new_range" ] && new_interval=$(ask "跳跃间隔（秒）" "${HOP_INTERVAL:-30}")
   if [ "$DRY_RUN" = 0 ]; then
     clear_hopping
@@ -819,8 +877,9 @@ deploy_mieru() {
 print_mieru() {
   load_mieru_meta
   if [ -z "$MI_PORT" ]; then say "这台机器上还没部署 Mieru 节点。"; return 0; fi
-  local host status=""
+  local host host6 status=""
   if [ "$DRY_RUN" = 1 ]; then host="<你的服务器公网 IP>"; else host=$(public_ip); fi
+  if [ "$DRY_RUN" = 1 ]; then host6="<你的服务器 IPv6>"; else host6=$(public_ip6); fi
   if [ "$MI_SYSTEMD" = 1 ] && command -v systemctl >/dev/null 2>&1; then
     status=$(systemctl is-active mita.service 2>/dev/null || true)
   elif ext_pid_alive "$EXT_DIR/mita.pid"; then status="active (nohup)"; else status="未运行"; fi
@@ -829,6 +888,7 @@ print_mieru() {
   say "========== Mieru 节点 =========="
   say "服务状态：$status"
   say "服务器：$host:$MI_PORT（TCP）"
+  if [ -n "$host6" ]; then say "服务器 IPv6：[$host6]:$MI_PORT（TCP）"; fi
   say "用户名：$MI_USER"
   say "密码：$MI_PASS"
   say ""
@@ -1062,13 +1122,15 @@ deploy_sudoku() {
 print_sudoku() {
   load_sudoku_meta
   if [ -z "$SU_PORT" ]; then say "这台机器上还没部署 Sudoku 节点。"; return 0; fi
-  local host status=""
+  local host host6 status=""
   if [ "$DRY_RUN" = 1 ]; then host="<你的服务器公网 IP>"; else host=$(public_ip); fi
+  if [ "$DRY_RUN" = 1 ]; then host6="<你的服务器 IPv6>"; else host6=$(public_ip6); fi
   if ext_pid_alive "$EXT_DIR/sudoku.pid"; then status="运行中"; else status="未运行"; fi
   say ""
   say "========== Sudoku 节点 =========="
   say "服务状态：$status"
   say "服务器：$host:$SU_PORT（TCP）"
+  if [ -n "$host6" ]; then say "服务器 IPv6：[$host6]:$SU_PORT（TCP）"; fi
   say "客户端 key（Available Private Key）：$SU_CLIENT_KEY"
   say "加密：$SU_AEAD，padding $SU_PAD_MIN-$SU_PAD_MAX"
   say ""
@@ -1252,13 +1314,15 @@ deploy_snell() {
 print_snell() {
   load_snell_meta
   if [ -z "$SN_PORT" ]; then say "这台机器上还没部署 Snell 节点。"; return 0; fi
-  local host status=""
+  local host host6 status=""
   if [ "$DRY_RUN" = 1 ]; then host="<你的服务器公网 IP>"; else host=$(public_ip); fi
+  if [ "$DRY_RUN" = 1 ]; then host6="<你的服务器 IPv6>"; else host6=$(public_ip6); fi
   if ext_pid_alive "$EXT_DIR/snell.pid"; then status="运行中"; else status="未运行"; fi
   say ""
   say "========== Snell 节点 =========="
   say "服务状态：$status"
   say "服务器：$host:$SN_PORT（TCP，双栈监听）"
+  if [ -n "$host6" ]; then say "服务器 IPv6：[$host6]:$SN_PORT（TCP，双栈监听）"; fi
   say "PSK：$SN_PSK"
   say ""
   say "--- Surge / Alto X 节点行（直接粘进 [Proxy]）---"
