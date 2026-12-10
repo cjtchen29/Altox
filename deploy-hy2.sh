@@ -23,8 +23,8 @@ set -euo pipefail
 
 DRY_RUN=0
 
-say() { # 终端输出绿色；管道/重定向时无颜色码（不影响 dry-run 逐字节比对）
-  if [ -t 1 ]; then printf '\033[32m%s\033[0m\n' "$*"; else printf '%s\n' "$*"; fi
+say() { # 终端输出加粗亮绿（手机小屏更清楚）；管道/重定向时无颜色码（不影响 dry-run 逐字节比对）
+  if [ -t 1 ]; then printf '\033[1;92m%s\033[0m\n' "$*"; else printf '%s\n' "$*"; fi
 }
 nav_88() { # nav_88 <输入>：88 则完全退出脚本，否则返回 0
   if [ "$1" = "88" ]; then say "退出。"; exit 0; fi
