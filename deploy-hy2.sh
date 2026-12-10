@@ -2,7 +2,11 @@
 # deploy-hy2.sh — Hysteria2 节点一键部署 / 管理（交互式菜单）
 #   部署新节点、查看当前节点、改主端口 / 跳跃端口 / 混淆（类型/密码）/ 证书 / 伪装域名、卸载
 #   混淆：salamander / gecko 二选一（默认 salamander；服务端和客户端类型必须一致，
-#   换类型会断掉原来类型的客户端；要两边并行得另起实例或另一台服务器）。
+#   换类型会断掉原来类型的客户端）。
+#   双实例（双轨）：一台服务器可以同时跑两个 HY2 节点——节点一 /etc/hysteria + hysteria-server、
+#   节点二 /etc/hysteria2 + hysteria-server2，各用自己的端口/密码/混淆/证书，菜单 14 切换当前操作的节点。
+#   两个节点可以一种 salamander、一种 gecko；同一个节点只能一种混淆。卸载节点一会删共用的
+#   hysteria 二进制和用户，节点二还在时不要卸节点一（脚本会先警告）。
 #   菜单 13：更新脚本到最新版（从 GitHub 拉取，语法检查通过后替换并重进菜单）。
 #   扩展节点（菜单 9/10/11）：同一台机器上另起 Mieru / Sudoku / Snell 节点，
 #   各用自己的端口与凭据（Snell 可用 Alto X/Surge；Mieru、Sudoku 只能用 Mihomo/Clash）
@@ -138,8 +142,48 @@ valid_hop_range() { # 分号分隔，每段是单个端口或 lo-hi，两端 1-6
 # 节点状态来自三处：/etc/hysteria/config.yaml（端口/密码/混淆/SNI/证书路径）、
 # iptables 里的 DNAT 规则（跳跃范围、网卡）、/etc/hysteria/.meta（跳跃间隔、证书来源）。
 # 老脚本部署的节点没有 .meta，跳跃间隔就显示默认值，改 SNI 时会多问一句证书来源。
+# 实例一的默认值；set_instance() 按 INST 改写（菜单 14 切换）
 CONF_DIR=/etc/hysteria
+SVC="hysteria-server"
+INST="1"
 HAS_NODE=0
+
+# ---------- 双实例 ----------
+# 一台服务器两个 HY2 节点：节点一 /etc/hysteria + hysteria-server（官方安装的服务），
+# 节点二 /etc/hysteria2 + hysteria-server2（从节点一的服务文件复制，只改名字和配置路径）。
+# 所有 HY2 流程都按当前 INST 走 CONF_DIR / SVC；扩展节点与工具箱与实例无关。
+inst_dir() { # inst_dir <1|2>：该实例的配置目录（dry-run 用 ./hy2-dryrun[/2]）
+  if [ "$1" = "2" ]; then
+    if [ "$DRY_RUN" = 1 ]; then printf './hy2-dryrun2'; else printf '/etc/hysteria2'; fi
+  else
+    if [ "$DRY_RUN" = 1 ]; then printf './hy2-dryrun'; else printf '/etc/hysteria'; fi
+  fi
+}
+inst_svc() { # inst_svc <1|2>：该实例的 systemd 服务名
+  if [ "$1" = "2" ]; then printf 'hysteria-server2'; else printf 'hysteria-server'; fi
+}
+set_instance() { # 按当前 INST 设 CONF_DIR / SVC
+  CONF_DIR=$(inst_dir "$INST")
+  SVC=$(inst_svc "$INST")
+}
+inst_summary() { # inst_summary <1|2>：该实例一句话状态（不碰全局变量）
+  local dir port type
+  dir=$(inst_dir "$1")
+  [ -f "$dir/config.yaml" ] || { printf '未部署'; return 0; }
+  port=$(grep -E '^listen: *:' "$dir/config.yaml" | head -1 | sed 's/.*://; s/[^0-9]//g' || true)
+  type=$(grep -A1 '^obfs:' "$dir/config.yaml" | grep -E '^  type:' | head -1 | sed 's/^  type: *//' || true)
+  printf ':%s %s' "$port" "${type:-未开启混淆}"
+}
+switch_instance() { # 菜单 14：在节点一/二之间切换当前操作的节点
+  if [ "$INST" = "1" ]; then INST="2"; else INST="1"; fi
+  set_instance
+  load_state
+  if [ "$HAS_NODE" = 1 ]; then
+    say "当前操作：节点$INST（:$PORT ${OBFS_TYPE:-未开启混淆}）。"
+  else
+    say "当前操作：节点$INST（还没部署）。"
+  fi
+}
 PORT=""; AUTH_PASS=""; OBFS_PASS=""; OBFS_TYPE=""; OBFS_MIN=""; OBFS_MAX=""; SNI=""
 CERT_FILE=""; KEY_FILE=""
 HOP_RANGE=""; HOP_INTERVAL=""; IFACE=""; CERT_MODE=""
@@ -420,8 +464,27 @@ restart_service() {
   [ "$DRY_RUN" = 1 ] && return 0
   # 配置/证书是 root 写的 600，服务跑在 hysteria 用户下：重启前先把属主还给 hysteria，否则读不到配置直接 failed（2026-12-03 凤凰城事故）。
   chown -R hysteria:hysteria "$CONF_DIR" 2>/dev/null || true
-  systemctl restart hysteria-server 2>/dev/null || systemctl enable --now hysteria-server 2>/dev/null || true
+  systemctl restart "$SVC" 2>/dev/null || systemctl enable --now "$SVC" 2>/dev/null || true
   sleep 1
+}
+
+write_instance2_unit() { # 节点二的 systemd 服务：从节点一的复制，只改名字和配置路径；没有节点一的服务文件时写个最小版
+  local unit1=/etc/systemd/system/hysteria-server.service unit2=/etc/systemd/system/hysteria-server2.service
+  if [ "$DRY_RUN" = 1 ]; then say "[DRY RUN] 写 $unit2（从节点一的服务文件复制，只改名字和配置路径）"; return 0; fi
+  if [ -f "$unit1" ]; then
+    sed -e 's|/etc/hysteria/|/etc/hysteria2/|g' -e 's/hysteria-server/hysteria-server2/g' "$unit1" > "$unit2" || { say "写节点二服务文件失败。"; return 1; }
+  else
+    {
+      printf '[Unit]\nDescription=Hysteria2 Server (instance 2)\nAfter=network.target\n\n'
+      printf '[Service]\nType=simple\n'
+      if id hysteria >/dev/null 2>&1; then printf 'User=hysteria\nGroup=hysteria\n'; fi
+      printf 'ExecStart=/usr/local/bin/hysteria server -c /etc/hysteria2/config.yaml\n'
+      printf 'Restart=on-failure\nRestartSec=5\nLimitNOFILE=65535\n\n'
+      printf '[Install]\nWantedBy=multi-user.target\n'
+    } > "$unit2" || { say "写节点二服务文件失败。"; return 1; }
+  fi
+  systemctl daemon-reload || true
+  say "节点二服务文件已写：$unit2"
 }
 
 # ---------- 查看节点 ----------
@@ -435,7 +498,7 @@ print_node() {
   [ "$DRY_RUN" = 1 ] && host="<你的服务器公网 IP>"
   [ "$DRY_RUN" = 1 ] && host6="<你的服务器 IPv6>"
   if command -v systemctl >/dev/null 2>&1; then
-    status=$(systemctl is-active hysteria-server.service 2>/dev/null || true)
+    status=$(systemctl is-active "$SVC.service" 2>/dev/null || true)
     [ -z "$status" ] && status="未知"
   else status="未知"; fi
   [ -z "$HOP_INTERVAL" ] && interval_note="（间隔未记录，显示默认值）"
@@ -509,14 +572,24 @@ print_node() {
 
 # ---------- 部署 ----------
 do_deploy() {
-  say "========== Hysteria2 一键部署 =========="
+  say "========== Hysteria2 一键部署（节点$INST） =========="
+  local other_inst="2" other_port=""
+  [ "$INST" = "2" ] && other_inst="1"
   while :; do
     PORT=$(ask "主端口（HY2 监听端口）" "443")
-    valid_port "$PORT" && break
-    say "端口必须是 1-65535 的数字，$PORT 不合法，请重新输入。"
+    if ! valid_port "$PORT"; then say "端口必须是 1-65535 的数字，$PORT 不合法，请重新输入。"; continue; fi
+    other_port=$(grep -E '^listen: *:' "$(inst_dir "$other_inst")/config.yaml" 2>/dev/null | head -1 | sed 's/.*://; s/[^0-9]//g' || true)
+    if [ -n "$other_port" ] && [ "$other_port" = "$PORT" ]; then
+      say "节点$other_inst 已经在用 $PORT 端口，两个节点不能同端口，请换一个。"
+      continue
+    fi
+    break
   done
   local hop_ask="Y"
   HOP_RANGE=""; HOP_INTERVAL=30
+  if [ "$INST" = "2" ] && [ -f "$(inst_dir 1)/config.yaml" ]; then
+    say "提醒：节点一已在跑，节点二的跳跃范围不要和节点一的重叠（重叠的端口只会进先加的那条规则），也可以不开启跳跃。"
+  fi
   hop_ask=$(ask "开启端口跳跃？(Y/n)" "Y")
   if [ "$hop_ask" != "n" ] && [ "$hop_ask" != "N" ]; then
     while :; do
@@ -582,10 +655,14 @@ do_deploy() {
     esac
   fi
 
-  # 1. 装服务端
+  # 1. 装服务端（节点二复用已装的二进制，不重跑官方脚本，避免碰节点一的服务）
   if [ "$DRY_RUN" = 0 ]; then
-    say "--- 安装 hysteria 服务端（官方脚本）---"
-    bash <(curl -fsSL https://get.hy2.sh/)
+    if [ "$INST" = "2" ] && command -v hysteria >/dev/null 2>&1; then
+      say "--- hysteria 已安装，跳过官方安装脚本 ---"
+    else
+      say "--- 安装 hysteria 服务端（官方脚本）---"
+      bash <(curl -fsSL https://get.hy2.sh/)
+    fi
   else
     say "--- [DRY RUN] 跳过安装 ---"
   fi
@@ -620,13 +697,14 @@ do_deploy() {
     [ -n "$HOP_RANGE" ] && ufw_allow_range "$HOP_RANGE"
   fi
 
-  # 6. 启动服务
+  # 6. 启动服务（节点二先写自己的服务文件）
+  if [ "$INST" = "2" ]; then write_instance2_unit; fi
   if [ "$DRY_RUN" = 0 ]; then
-    say "--- 启动 hysteria-server ---"
+    say "--- 启动 $SVC ---"
     chown -R hysteria:hysteria "$CONF_DIR" 2>/dev/null || true
-    systemctl enable --now hysteria-server
+    systemctl enable --now "$SVC"
     sleep 2
-    systemctl --no-pager status hysteria-server --lines=5 || true
+    systemctl --no-pager status "$SVC" --lines=5 || true
     ss -ulnp 2>/dev/null | grep -E ":$PORT" || true
   fi
 
@@ -647,6 +725,11 @@ mod_port() {
     new=$(ask "新主端口" "$PORT")
   done
   [ "$new" = "$old" ] && { say "没变。"; return 0; }
+  # 两个实例不能抢同一个端口
+  local other_inst="2" other_port=""
+  [ "$INST" = "2" ] && other_inst="1"
+  other_port=$(grep -E '^listen: *:' "$(inst_dir "$other_inst")/config.yaml" 2>/dev/null | head -1 | sed 's/.*://; s/[^0-9]//g' || true)
+  if [ -n "$other_port" ] && [ "$other_port" = "$new" ]; then say "节点$other_inst 已经在用 $new 端口，两个节点不能同端口，没改。"; return 0; fi
   if [ "$DRY_RUN" = 0 ] && command -v iptables >/dev/null 2>&1; then
     while IFS= read -r line; do
       [ -z "$line" ] && continue
@@ -819,9 +902,34 @@ mod_sni() {
 }
 
 do_uninstall() {
+  load_state
+  if [ "$INST" = "2" ]; then uninstall_instance2; return 0; fi
+  # 节点一：外部卸载脚本会删共用的 hysteria 二进制、用户和 iptables 持久化服务，节点二还在时会把它一起断掉
+  if [ -f "$(inst_dir 2)/config.yaml" ]; then
+    say "注意：节点二还在。卸载节点一的脚本会删共用的 /usr/local/bin/hysteria、hysteria 用户和 iptables 持久化服务，节点二也会跟着停。"
+    local go_ask="N"
+    go_ask=$(ask "确认继续卸载节点一？(y/N)" "N")
+    if [ "$go_ask" != "y" ] && [ "$go_ask" != "Y" ]; then say "已取消，没改。"; return 0; fi
+  fi
   say "拉取卸载脚本（它会自己再问一次 yes 才删）……"
   bash <(curl -fsSL https://raw.githubusercontent.com/cjtchen29/Altox/main/uninstall-hy2.sh)
   say "卸载脚本跑完了。"
+}
+uninstall_instance2() { # 只卸节点二：停服务、删服务文件、清跳跃规则、删配置目录；不碰共用的二进制和用户，节点一不受影响
+  load_state
+  if [ "$HAS_NODE" = 0 ]; then say "节点二还没部署。"; return 0; fi
+  say "要卸载的是节点二（:$PORT ${OBFS_TYPE:-未开启混淆}），节点一不受影响。"
+  local go_ask="N"
+  go_ask=$(ask "确认卸载节点二？(y/N)" "N")
+  if [ "$go_ask" != "y" ] && [ "$go_ask" != "Y" ]; then say "已取消，没改。"; return 0; fi
+  if [ "$DRY_RUN" = 1 ]; then say "[DRY RUN] 停 $SVC、删服务文件、清跳跃规则、删 $CONF_DIR（跳过）"; return 0; fi
+  systemctl disable --now "$SVC.service" 2>/dev/null || true
+  rm -f /etc/systemd/system/hysteria-server2.service
+  systemctl daemon-reload 2>/dev/null || true
+  clear_hopping
+  persist_iptables
+  rm -rf "$CONF_DIR"
+  say "节点二已卸载，节点一不受影响。"
 }
 
 # ---------- 扩展协议：Mieru / Sudoku / Snell ----------
@@ -3180,6 +3288,8 @@ main_menu() {
     load_state
     say ""
     say "========== 节点管理器 =========="
+    say "节点一：$(inst_summary 1) | 节点二：$(inst_summary 2)"
+    say "当前操作：节点$INST"
     if [ "$HAS_NODE" = 1 ]; then
       say "当前节点：$PORT 端口，跳跃 ${HOP_RANGE:-未开启}，SNI $SNI"
       say "  1) 查看当前节点"
@@ -3198,9 +3308,10 @@ main_menu() {
       say "  扩展节点：$(ext_summary)"
       say "  12) VPS工具箱（系统工具 / 测试脚本 / 甲骨文专区）"
       say "  13) 更新脚本到最新版"
+      say "  14) 切换节点（当前：节点$INST）"
       say "  0) 退出"
       say " 88) 完全退出"
-      read -r -p "选个操作 [0-13, 88]: " choice || break
+      read -r -p "选个操作 [0-14, 88]: " choice || break
       nav_88 "$choice"
       case "$choice" in
         1) print_node ;;
@@ -3216,8 +3327,9 @@ main_menu() {
         11) menu_snell ;;
         12) menu_toolbox ;;
         13) update_script ;;
+        14) switch_instance ;;
         0) break ;;
-        *) say "没这个选项，选 0-13 或 88。" ;;
+        *) say "没这个选项，选 0-14 或 88。" ;;
       esac
     else
       say "这台机器上还没有节点。"
@@ -3230,9 +3342,10 @@ main_menu() {
       say "  扩展节点：$(ext_summary)"
       say "  12) VPS工具箱（系统工具 / 测试脚本 / 甲骨文专区）"
       say "  13) 更新脚本到最新版"
+      say "  14) 切换节点（当前：节点$INST）"
       say "  0) 退出"
       say " 88) 完全退出"
-      read -r -p "选个操作 [0-13, 88]: " choice || break
+      read -r -p "选个操作 [0-14, 88]: " choice || break
       nav_88 "$choice"
       case "$choice" in
         1) do_deploy ;;
@@ -3241,8 +3354,9 @@ main_menu() {
         11) menu_snell ;;
         12) menu_toolbox ;;
         13) update_script ;;
+        14) switch_instance ;;
         0) break ;;
-        *) say "没这个选项，选 0、1、9-13 或 88。" ;;
+        *) say "没这个选项，选 0、1、9-14 或 88。" ;;
       esac
     fi
   done
@@ -3259,8 +3373,8 @@ main() {
       *) say "未知参数：$1（可用 --deploy / --dry-run）"; exit 1 ;;
     esac
   done
-  CONF_DIR=/etc/hysteria
-  [ "$DRY_RUN" = 1 ] && CONF_DIR="./hy2-dryrun"
+  INST="1"
+  set_instance
   EXT_DIR=/etc/hy2-ext
   [ "$DRY_RUN" = 1 ] && EXT_DIR="./hy2-dryrun/ext"
   if [ "$DRY_RUN" = 0 ] && [ "$(id -u)" != 0 ]; then
