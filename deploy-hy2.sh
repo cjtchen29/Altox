@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # deploy-hy2.sh — Hysteria2 节点一键部署 / 管理（交互式菜单）
-#   部署新节点、查看当前节点、改主端口 / 跳跃端口 / 混淆密码 / 证书 / 伪装域名、卸载
+#   部署新节点、查看当前节点、改主端口 / 跳跃端口 / 混淆（类型/密码）/ 证书 / 伪装域名、卸载
+#   混淆：salamander / gecko 二选一（默认 salamander；服务端和客户端类型必须一致，
+#   换类型会断掉原来类型的客户端；要两边并行得另起实例或另一台服务器）。
+#   菜单 13：更新脚本到最新版（从 GitHub 拉取，语法检查通过后替换并重进菜单）。
 #   扩展节点（菜单 9/10/11）：同一台机器上另起 Mieru / Sudoku / Snell 节点，
 #   各用自己的端口与凭据（Snell 可用 Alto X/Surge；Mieru、Sudoku 只能用 Mihomo/Clash）
 #   VPS工具箱（菜单 12）：系统工具 / 测试脚本合集 / 甲骨文专区（见“VPS工具箱”一节）。
@@ -72,6 +75,26 @@ self_install() {
   hash -r >/dev/null 2>&1 || true
   say "已保存，下次直接输 c 即可进节点管理器。"
 }
+update_script() { # 菜单 13：从 GitHub 拉最新版，语法检查通过后替换当前运行的脚本文件并重进菜单
+  local url tmp target src
+  url="${SELF_INSTALL_URL:-https://raw.githubusercontent.com/cjtchen29/Altox/main/deploy-hy2.sh}"
+  src="${BASH_SOURCE[0]:-}"
+  case "$src" in
+    /dev/fd/*) target="/usr/local/bin/deploy-hy2.sh" ;; # 一键命令管道拉取：更新已保存的那份
+    "") target="/usr/local/bin/deploy-hy2.sh" ;;
+    *) target="$src" ;; # 本地文件：更新这个文件本身
+  esac
+  command -v curl >/dev/null 2>&1 || { say "缺少 curl，无法更新。"; return 0; }
+  [ -w "$(dirname "$target")" ] || { say "目录 $(dirname "$target") 不可写，无法更新（用 sudo 再试）。"; return 0; }
+  tmp="$target.tmp.$$"
+  curl -fsSL "$url" -o "$tmp" || { rm -f "$tmp"; say "下载失败，没更新。"; return 0; }
+  bash -n "$tmp" || { rm -f "$tmp"; say "下载的脚本语法检查没过，没更新。"; return 0; }
+  mv "$tmp" "$target" || { rm -f "$tmp"; say "替换失败，没更新。"; return 0; }
+  chmod +x "$target" 2>/dev/null || true
+  say "已更新到最新版：$target"
+  say "正在用新版重新进菜单……"
+  exec bash "$target"
+}
 ask() { # ask "提示" "默认值" -> 输出用户输入或默认值
   local prompt="$1" def="$2" ans
   if [ -n "$def" ]; then
@@ -87,6 +110,10 @@ valid_port() { # 1-65535 的整数（84498 这类超范围端口会让 hysteria 
   case "$1" in ''|*[!0-9]*) return 1;; esac
   [ "${#1}" -gt 5 ] && return 1
   (( 10#$1 >= 1 && 10#$1 <= 65535 ))
+}
+valid_gecko_size() { # Gecko 分片包大小：1-2048 的整数（官方上限 2048）
+  case "$1" in ''|*[!0-9]*) return 1;; esac
+  (( 10#$1 >= 1 && 10#$1 <= 2048 ))
 }
 valid_hop_range() { # 分号分隔，每段是单个端口或 lo-hi，两端 1-65535 且 lo<=hi
   local range="$1" item lo hi
@@ -113,7 +140,7 @@ valid_hop_range() { # 分号分隔，每段是单个端口或 lo-hi，两端 1-6
 # 老脚本部署的节点没有 .meta，跳跃间隔就显示默认值，改 SNI 时会多问一句证书来源。
 CONF_DIR=/etc/hysteria
 HAS_NODE=0
-PORT=""; AUTH_PASS=""; OBFS_PASS=""; SNI=""
+PORT=""; AUTH_PASS=""; OBFS_PASS=""; OBFS_TYPE=""; OBFS_MIN=""; OBFS_MAX=""; SNI=""
 CERT_FILE=""; KEY_FILE=""
 HOP_RANGE=""; HOP_INTERVAL=""; IFACE=""; CERT_MODE=""
 
@@ -150,7 +177,7 @@ ipt_rule_iface() { printf '%s' "$1" | sed -n 's/.*-i \([^ ]*\).*/\1/p'; }
 
 load_state() {
   HAS_NODE=0
-  PORT=""; AUTH_PASS=""; OBFS_PASS=""; SNI=""
+  PORT=""; AUTH_PASS=""; OBFS_PASS=""; OBFS_TYPE=""; OBFS_MIN=""; OBFS_MAX=""; SNI=""
   CERT_FILE="$CONF_DIR/cert.pem"; KEY_FILE="$CONF_DIR/key.pem"
   HOP_RANGE=""; HOP_INTERVAL=""; IFACE=""; CERT_MODE=""
   [ -f "$CONF_DIR/.meta" ] && load_meta
@@ -159,6 +186,11 @@ load_state() {
     PORT=$(grep -E '^listen: *:' "$CONF_DIR/config.yaml" | head -1 | sed 's/.*://; s/[^0-9]//g' || true)
     AUTH_PASS=$(grep -E '^  password:' "$CONF_DIR/config.yaml" | head -1 | sed 's/^  password: *//' || true)
     OBFS_PASS=$(grep -E '^    password:' "$CONF_DIR/config.yaml" | head -1 | sed 's/^    password: *//' || true)
+    OBFS_TYPE=$(grep -A1 '^obfs:' "$CONF_DIR/config.yaml" | grep -E '^  type:' | head -1 | sed 's/^  type: *//' || true)
+    OBFS_MIN=$(grep -E '^    minPacketSize:' "$CONF_DIR/config.yaml" | head -1 | sed 's/^    minPacketSize: *//' || true)
+    OBFS_MAX=$(grep -E '^    maxPacketSize:' "$CONF_DIR/config.yaml" | head -1 | sed 's/^    maxPacketSize: *//' || true)
+    # 老配置只有密码没写类型时，默认 salamander
+    if [ -n "$OBFS_PASS" ] && [ -z "$OBFS_TYPE" ]; then OBFS_TYPE="salamander"; fi
     SNI=$(grep -E '^    url: https?://' "$CONF_DIR/config.yaml" | head -1 | sed 's/^    url: https:\/\///; s/ *$//' || true)
     CERT_FILE=$(grep -E '^  cert:' "$CONF_DIR/config.yaml" | head -1 | sed 's/^  cert: *//' || true)
     KEY_FILE=$(grep -E '^  key:' "$CONF_DIR/config.yaml" | head -1 | sed 's/^  key: *//' || true)
@@ -209,7 +241,11 @@ write_config() {
     printf 'auth:\n  type: password\n  password: %s\n' "$AUTH_PASS"
     printf 'masquerade:\n  type: proxy\n  proxy:\n    url: https://%s\n    rewriteHost: true\n' "$SNI"
     if [ -n "$OBFS_PASS" ]; then
-      printf 'obfs:\n  type: salamander\n  salamander:\n    password: %s\n' "$OBFS_PASS"
+      if [ "$OBFS_TYPE" = "gecko" ]; then
+        printf 'obfs:\n  type: gecko\n  gecko:\n    password: %s\n    minPacketSize: %s\n    maxPacketSize: %s\n' "$OBFS_PASS" "${OBFS_MIN:-512}" "${OBFS_MAX:-1200}"
+      else
+        printf 'obfs:\n  type: salamander\n  salamander:\n    password: %s\n' "$OBFS_PASS"
+      fi
     fi
   } > "$CONF_DIR/config.yaml"
   chmod 600 "$CONF_DIR/config.yaml"
@@ -409,20 +445,26 @@ print_node() {
   say "服务器 IPv4：$host:$PORT"
   if [ -n "$host6" ]; then say "服务器 IPv6：[$host6]:$PORT"; else say "服务器 IPv6：无（本机没有 IPv6 出口）"; fi
   say "认证密码：$AUTH_PASS"
-  if [ -n "$OBFS_PASS" ]; then say "混淆：salamander，混淆密码：$OBFS_PASS"; else say "混淆：未开启"; fi
+  if [ -n "$OBFS_PASS" ]; then
+    if [ "$OBFS_TYPE" = "gecko" ]; then say "混淆：gecko（分片 ${OBFS_MIN:-512}-${OBFS_MAX:-1200} 字节），混淆密码：$OBFS_PASS"; else say "混淆：salamander，混淆密码：$OBFS_PASS"; fi
+  else say "混淆：未开启"; fi
   if [ -n "$HOP_RANGE" ]; then say "端口跳跃：$HOP_RANGE，间隔 ${HOP_INTERVAL:-30} 秒$interval_note（主端口 $PORT 将被忽略）"; else say "端口跳跃：未开启"; fi
   say "伪装域名（SNI）：$SNI"
   say "证书指纹 pinSHA256：$pin"
   say ""
   say "--- Surge 节点行（直接粘进 [Proxy]）---"
   local line="hy2 = hysteria2, $host, $PORT, password=$AUTH_PASS, sni=$SNI, skip-cert-verify=true"
-  [ -n "$OBFS_PASS" ] && line="$line, obfs=salamander, obfs-password=$OBFS_PASS"
+  if [ -n "$OBFS_PASS" ]; then
+    if [ "$OBFS_TYPE" = "gecko" ]; then line="$line, obfs=gecko, obfs-password=$OBFS_PASS"; else line="$line, obfs=salamander, obfs-password=$OBFS_PASS"; fi
+  fi
   line="$line, pinSHA256=$pin"
   [ -n "$HOP_RANGE" ] && line="$line, port-hopping=$HOP_RANGE, port-hopping-interval=${HOP_INTERVAL:-30}"
   say "$line"
   if [ -n "$host6" ]; then
     local line6="hy2 = hysteria2, [$host6], $PORT, password=$AUTH_PASS, sni=$SNI, skip-cert-verify=true"
-    [ -n "$OBFS_PASS" ] && line6="$line6, obfs=salamander, obfs-password=$OBFS_PASS"
+    if [ -n "$OBFS_PASS" ]; then
+      if [ "$OBFS_TYPE" = "gecko" ]; then line6="$line6, obfs=gecko, obfs-password=$OBFS_PASS"; else line6="$line6, obfs=salamander, obfs-password=$OBFS_PASS"; fi
+    fi
     line6="$line6, pinSHA256=$pin"
     [ -n "$HOP_RANGE" ] && line6="$line6, port-hopping=$HOP_RANGE, port-hopping-interval=${HOP_INTERVAL:-30}"
     say "$line6"
@@ -437,15 +479,25 @@ print_node() {
   say "  pinSHA256: $pin"
   if [ -n "$OBFS_PASS" ]; then
     say "obfs:"
-    say "  type: salamander"
-    say "  salamander:"
-    say "    password: $OBFS_PASS"
+    if [ "$OBFS_TYPE" = "gecko" ]; then
+      say "  type: gecko"
+      say "  gecko:"
+      say "    password: $OBFS_PASS"
+      say "    minPacketSize: ${OBFS_MIN:-512}"
+      say "    maxPacketSize: ${OBFS_MAX:-1200}"
+    else
+      say "  type: salamander"
+      say "  salamander:"
+      say "    password: $OBFS_PASS"
+    fi
   fi
   say ""
   say "--- Alto X 填法 ---"
   say "在节点编辑器里：服务器 $host，端口 $PORT，密码 $AUTH_PASS，SNI $SNI，跳过证书校验开。"
   if [ -n "$host6" ]; then say "IPv6 也能用：服务器填 [$host6]（带方括号），其他一样。"; fi
-  if [ -n "$OBFS_PASS" ]; then say "混淆类型填 salamander，混淆密码填上面那个。"; fi
+  if [ -n "$OBFS_PASS" ]; then
+    if [ "$OBFS_TYPE" = "gecko" ]; then say "混淆类型填 gecko，混淆密码填上面那个，分片 ${OBFS_MIN:-512}-${OBFS_MAX:-1200}。"; else say "混淆类型填 salamander，混淆密码填上面那个。"; fi
+  fi
   if [ -n "$HOP_RANGE" ]; then say "跳端口填 $HOP_RANGE（0.9.278 起生效，之前版本只保存不跳）。"; fi
   say ""
   say "--- 防火墙提醒 ---"
@@ -474,12 +526,36 @@ do_deploy() {
     done
     HOP_INTERVAL=$(ask "跳跃间隔（秒，客户端轮换周期）" "30")
   fi
-  local obfs_ask="Y"
-  OBFS_PASS=""
-  obfs_ask=$(ask "开启 salamander 混淆？(Y/n)" "Y")
-  if [ "$obfs_ask" != "n" ] && [ "$obfs_ask" != "N" ]; then
+  local obfs_choice="2" old_obfs_type="$OBFS_TYPE"
+  OBFS_TYPE=""; OBFS_PASS=""; OBFS_MIN="512"; OBFS_MAX="1200"
+  obfs_choice=$(ask "混淆类型：1=不开启 2=salamander（默认） 3=gecko" "2")
+  case "$obfs_choice" in
+    1) OBFS_TYPE="" ;;
+    3) OBFS_TYPE="gecko" ;;
+    *) OBFS_TYPE="salamander" ;;
+  esac
+  if [ -n "$OBFS_TYPE" ]; then
     OBFS_PASS=$(ask "混淆密码（留空自动生成）" "")
     [ -z "$OBFS_PASS" ] && OBFS_PASS=$(rand_hex)
+    if [ "$OBFS_TYPE" = "gecko" ]; then
+      while :; do
+        OBFS_MIN=$(ask "Gecko 分片最小包（字节，默认 512）" "512")
+        valid_gecko_size "$OBFS_MIN" && break
+        say "最小包必须是 1-2048 的数字。"
+      done
+      while :; do
+        OBFS_MAX=$(ask "Gecko 分片最大包（字节，默认 1200）" "1200")
+        if valid_gecko_size "$OBFS_MAX" && [ "$((10#$OBFS_MAX))" -ge "$((10#$OBFS_MIN))" ]; then break; fi
+        say "最大包必须是 1-2048 的数字，且不能小于最小包 $OBFS_MIN。"
+      done
+    fi
+  fi
+  # 换类型会断掉原来类型的客户端；本脚本一台服务器只管一个 HY2 节点，要双轨并行得另起实例或另一台服务器
+  if [ "$HAS_NODE" = 1 ] && [ -n "$old_obfs_type" ] && [ "$old_obfs_type" != "${OBFS_TYPE:-none}" ]; then
+    say "注意：当前节点是 $old_obfs_type，改成 ${OBFS_TYPE:-不开启} 后，原来的客户端就连不上了（服务端和客户端类型必须一致）。"
+    local go_ask="Y"
+    go_ask=$(ask "确认替换？(Y/n)" "Y")
+    if [ "$go_ask" = "n" ] || [ "$go_ask" = "N" ]; then say "已取消，没改。"; return 0; fi
   fi
   AUTH_PASS=$(ask "认证密码（留空自动生成）" "")
   [ -z "$AUTH_PASS" ] && AUTH_PASS=$(rand_hex)
@@ -653,16 +729,46 @@ mod_hopping() {
 mod_obfs() {
   load_state
   if [ "$HAS_NODE" = 0 ]; then say "还没部署节点。"; return 0; fi
-  local new_pass
-  if [ -n "$OBFS_PASS" ]; then
-    new_pass=$(ask "新混淆密码（留空=关闭混淆）" "$OBFS_PASS")
+  local choice new_type new_pass new_min new_max old_type go_ask
+  old_type="$OBFS_TYPE"
+  say "当前混淆：${OBFS_TYPE:-未开启}"
+  choice=$(ask "混淆类型：1=不开启 2=salamander 3=gecko（留空=保持 ${OBFS_TYPE:-未开启}）" "")
+  case "$choice" in
+    1) new_type="" ;;
+    2) new_type="salamander" ;;
+    3) new_type="gecko" ;;
+    "") new_type="$OBFS_TYPE" ;;
+    *) say "没这个选项，没改。"; return 0 ;;
+  esac
+  new_pass="$OBFS_PASS"; new_min="${OBFS_MIN:-512}"; new_max="${OBFS_MAX:-1200}"
+  if [ -n "$new_type" ]; then
+    new_pass=$(ask "混淆密码（留空=保持当前密码）" "$OBFS_PASS")
+    if [ -z "$new_pass" ]; then new_pass=$(rand_hex); say "混淆密码留空，已自动生成。"; fi
+    if [ "$new_type" = "gecko" ]; then
+      while :; do
+        new_min=$(ask "Gecko 分片最小包（字节）" "$new_min")
+        valid_gecko_size "$new_min" && break
+        say "最小包必须是 1-2048 的数字。"
+      done
+      while :; do
+        new_max=$(ask "Gecko 分片最大包（字节）" "$new_max")
+        if valid_gecko_size "$new_max" && [ "$((10#$new_max))" -ge "$((10#$new_min))" ]; then break; fi
+        say "最大包必须是 1-2048 的数字，且不能小于最小包 $new_min。"
+      done
+    fi
   else
-    new_pass=$(ask "混淆密码（留空=不开启混淆）" "")
+    new_pass=""
   fi
-  OBFS_PASS="$new_pass"
+  # 换类型会断掉原来类型的客户端，先确认再写
+  if [ -n "$old_type" ] && [ "$old_type" != "${new_type:-none}" ]; then
+    say "注意：原来是 $old_type，改成 ${new_type:-不开启} 后，原来的客户端就连不上了（服务端和客户端类型必须一致）。"
+    go_ask=$(ask "确认改？(Y/n)" "Y")
+    if [ "$go_ask" = "n" ] || [ "$go_ask" = "N" ]; then say "已取消，没改。"; return 0; fi
+  fi
+  OBFS_TYPE="$new_type"; OBFS_PASS="$new_pass"; OBFS_MIN="$new_min"; OBFS_MAX="$new_max"
   write_config
   restart_service
-  if [ -n "$OBFS_PASS" ]; then say "混淆密码已更新。"; else say "混淆已关闭。"; fi
+  if [ -n "$OBFS_PASS" ]; then say "混淆已更新：$OBFS_TYPE。"; else say "混淆已关闭。"; fi
   print_node
 }
 
@@ -3079,7 +3185,7 @@ main_menu() {
       say "  1) 查看当前节点"
       say "  2) 修改主端口"
       say "  3) 修改跳跃端口"
-      say "  4) 修改混淆密码"
+      say "  4) 修改混淆（类型/密码）"
       say "  5) 修改证书"
       say "  6) 修改伪装域名（SNI）"
       say "  7) 重新部署（覆盖当前节点）"
@@ -3091,9 +3197,10 @@ main_menu() {
       say "  11) Snell 管理（Alto X/Surge 可用）"
       say "  扩展节点：$(ext_summary)"
       say "  12) VPS工具箱（系统工具 / 测试脚本 / 甲骨文专区）"
+      say "  13) 更新脚本到最新版"
       say "  0) 退出"
       say " 88) 完全退出"
-      read -r -p "选个操作 [0-12, 88]: " choice || break
+      read -r -p "选个操作 [0-13, 88]: " choice || break
       nav_88 "$choice"
       case "$choice" in
         1) print_node ;;
@@ -3108,8 +3215,9 @@ main_menu() {
         10) menu_sudoku ;;
         11) menu_snell ;;
         12) menu_toolbox ;;
+        13) update_script ;;
         0) break ;;
-        *) say "没这个选项，选 0-12 或 88。" ;;
+        *) say "没这个选项，选 0-13 或 88。" ;;
       esac
     else
       say "这台机器上还没有节点。"
@@ -3121,9 +3229,10 @@ main_menu() {
       say "  11) Snell 管理（Alto X/Surge 可用）"
       say "  扩展节点：$(ext_summary)"
       say "  12) VPS工具箱（系统工具 / 测试脚本 / 甲骨文专区）"
+      say "  13) 更新脚本到最新版"
       say "  0) 退出"
       say " 88) 完全退出"
-      read -r -p "选个操作 [0-12, 88]: " choice || break
+      read -r -p "选个操作 [0-13, 88]: " choice || break
       nav_88 "$choice"
       case "$choice" in
         1) do_deploy ;;
@@ -3131,8 +3240,9 @@ main_menu() {
         10) menu_sudoku ;;
         11) menu_snell ;;
         12) menu_toolbox ;;
+        13) update_script ;;
         0) break ;;
-        *) say "没这个选项，选 0、1、9-12 或 88。" ;;
+        *) say "没这个选项，选 0、1、9-13 或 88。" ;;
       esac
     fi
   done
