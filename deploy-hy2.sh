@@ -21,6 +21,9 @@
 #   bash deploy-hy2.sh --dry-run    # 演练部署：只生成证书和配置到 ./hy2-dryrun，不改系统
 set -euo pipefail
 
+# 脚本版本（自更新靠它判断新旧；每次改脚本必须递增，格式 YYYYMMDDNN 纯数字可比大小）
+SCRIPT_VERSION=2026121502
+
 DRY_RUN=0
 
 say() { # 终端输出加粗亮绿（手机小屏更清楚）；管道/重定向时无颜色码（不影响 dry-run 逐字节比对）
@@ -29,6 +32,32 @@ say() { # 终端输出加粗亮绿（手机小屏更清楚）；管道/重定向
 nav_88() { # nav_88 <输入>：88 则完全退出脚本，否则返回 0
   if [ "$1" = "88" ]; then say "退出。"; exit 0; fi
   return 0
+}
+
+
+# ---------- 自更新/自保存共用 ----------
+script_version_of() { # script_version_of <文件>：打印文件里的 SCRIPT_VERSION 数字，没有则打印 0
+  local v
+  v=$(grep -m1 -E '^SCRIPT_VERSION=[0-9]+' "$1" 2>/dev/null | sed 's/^SCRIPT_VERSION=//' || true)
+  case "$v" in ''|*[!0-9]*) printf '0' ;; *) printf '%s' "$v" ;; esac
+}
+is_our_script() { # is_our_script <文件>：是不是本脚本（文件名对，或带版本标记/脚本头）
+  local f="$1"
+  [ -f "$f" ] || return 1
+  case "$(basename "$f")" in deploy-hy2.sh) return 0 ;; esac
+  grep -qm1 -E '^SCRIPT_VERSION=[0-9]+' "$f" 2>/dev/null && return 0
+  head -3 "$f" 2>/dev/null | grep -q 'deploy-hy2.sh' && return 0
+  return 1
+}
+cache_bust_url() { # http(s) 地址加时间戳绕 GitHub raw CDN 缓存；file:// 等原样返回
+  case "$1" in
+    http://*|https://*)
+      case "$1" in
+        *\?*) printf '%s&t=%s' "$1" "$(date +%s)" ;;
+        *) printf '%s?t=%s' "$1" "$(date +%s)" ;;
+      esac ;;
+    *) printf '%s' "$1" ;;
+  esac
 }
 
 # ---------- 首次运行自保存 ----------
@@ -45,8 +74,20 @@ self_install() {
   if [ -f "$target" ] && [ -L "$dir/c" ] && [ "$(readlink -f "$dir/c" 2>/dev/null || true)" = "$target" ]; then
     return 0
   fi
-  # c 已存在且指向别的东西：不覆盖，只提示
+  # c 已存在：指向本脚本的另一份拷贝也算我们的，收编到规范位置，不再误报“指向别处”
   if [ -e "$dir/c" ] && [ "$(readlink -f "$dir/c" 2>/dev/null || true)" != "$target" ]; then
+    local c_real; c_real=$(readlink -f "$dir/c" 2>/dev/null || true)
+    if is_our_script "$c_real"; then
+      if [ ! -f "$target" ]; then
+        cp "$c_real" "$target" 2>/dev/null && chmod +x "$target" 2>/dev/null || true
+      fi
+      if [ -f "$target" ]; then
+        ln -sf "$target" "$dir/c" 2>/dev/null || true
+        ln -sf "$target" "$dir/C" 2>/dev/null || true
+        hash -r >/dev/null 2>&1 || true
+        return 0
+      fi
+    fi
     say "快捷键 c 已存在且指向别处，未覆盖；请手动处理后再运行一次。"; return 0
   fi
   # 默认目录需要 root（测试用 SELF_INSTALL_DIR 覆盖时不查 root，只查目录可写）
@@ -61,12 +102,12 @@ self_install() {
       /dev/fd/*) # 一键命令管道拉取：从规范地址下载保存
         command -v curl >/dev/null 2>&1 || { say "缺少 curl，无法自动保存；装好 curl 后再运行一次即可。"; return 0; }
         tmp="$target.tmp.$$"
-        curl -fsSL "$url" -o "$tmp" 2>/dev/null || { rm -f "$tmp" 2>/dev/null || true; say "下载脚本失败，未自动保存；下次运行时会再试。"; return 0; }
+        curl -fsSL "$(cache_bust_url "$url")" -o "$tmp" 2>/dev/null || { rm -f "$tmp" 2>/dev/null || true; say "下载脚本失败，未自动保存；下次运行时会再试。"; return 0; }
         mv "$tmp" "$target" 2>/dev/null || { rm -f "$tmp" 2>/dev/null || true; say "保存脚本失败，未自动保存；下次运行时会再试。"; return 0; }
         ;;
       *)
-        if [ -n "$src" ] && [ -f "$src" ]; then # 本地文件：直接复制自身
-          cp "$src" "$target" 2>/dev/null || { say "保存脚本失败，未自动保存；下次运行时会再试。"; return 0; }
+        if [ -n "$src" ] && [ -f "$src" ]; then # 本地文件：解析软链后复制真实文件
+          cp "$(readlink -f "$src" 2>/dev/null || printf '%s' "$src")" "$target" 2>/dev/null || { say "保存脚本失败，未自动保存；下次运行时会再试。"; return 0; }
         else
           say "无法确定脚本来源，未自动保存。"; return 0
         fi
@@ -79,23 +120,45 @@ self_install() {
   hash -r >/dev/null 2>&1 || true
   say "已保存，下次直接输 c 即可进节点管理器。"
 }
-update_script() { # 菜单 13：从 GitHub 拉最新版，语法检查通过后替换当前运行的脚本文件并重进菜单
-  local url tmp target src
+update_script() { # 菜单 13：拉最新版，验版本确实更新后替换真实文件（解析软链）并重进菜单
+  local url tmp target src dir canon new_ver
   url="${SELF_INSTALL_URL:-https://raw.githubusercontent.com/cjtchen29/Altox/main/deploy-hy2.sh}"
+  dir="${SELF_INSTALL_DIR:-/usr/local/bin}"
+  canon="$dir/deploy-hy2.sh"
   src="${BASH_SOURCE[0]:-}"
   case "$src" in
-    /dev/fd/*) target="/usr/local/bin/deploy-hy2.sh" ;; # 一键命令管道拉取：更新已保存的那份
-    "") target="/usr/local/bin/deploy-hy2.sh" ;;
-    *) target="$src" ;; # 本地文件：更新这个文件本身
+    /dev/fd/*|"") target="$canon" ;; # 一键命令管道拉取：更新已保存的那份
+    *) target=$(readlink -f "$src" 2>/dev/null || printf '%s' "$src") ;; # 经 c 软链运行：更新真实文件，软链保留
   esac
   command -v curl >/dev/null 2>&1 || { say "缺少 curl，无法更新。"; return 0; }
   [ -w "$(dirname "$target")" ] || { say "目录 $(dirname "$target") 不可写，无法更新（用 sudo 再试）。"; return 0; }
   tmp="$target.tmp.$$"
-  curl -fsSL "$url" -o "$tmp" || { rm -f "$tmp"; say "下载失败，没更新。"; return 0; }
+  # 加时间戳绕 CDN 缓存：刚推送就更新时，raw 可能还缓存着旧版（2026-12-15 实证）
+  curl -fsSL "$(cache_bust_url "$url")" -o "$tmp" || { rm -f "$tmp"; say "下载失败，没更新。"; return 0; }
   bash -n "$tmp" || { rm -f "$tmp"; say "下载的脚本语法检查没过，没更新。"; return 0; }
+  new_ver=$(script_version_of "$tmp")
+  if [ "$new_ver" -le "$SCRIPT_VERSION" ]; then
+    rm -f "$tmp"
+    if [ "$new_ver" = "$SCRIPT_VERSION" ]; then
+      say "已经是最新版（版本 $SCRIPT_VERSION），不用更新。"
+    else
+      say "下载到的版本 $new_ver 不比当前 $SCRIPT_VERSION 新（可能 CDN 还在缓存旧版），没更新；过几分钟再选 13 试。"
+    fi
+    return 0
+  fi
   mv "$tmp" "$target" || { rm -f "$tmp"; say "替换失败，没更新。"; return 0; }
   chmod +x "$target" 2>/dev/null || true
-  say "已更新到最新版：$target"
+  # 规范位置还有另一份旧拷贝时一并同步，c/C 统一指过去，避免下次又跑到旧版
+  if [ "$target" != "$canon" ] && [ -w "$dir" ]; then
+    cp "$target" "$canon" 2>/dev/null && chmod +x "$canon" 2>/dev/null || true
+    if [ -f "$canon" ] && { [ ! -e "$dir/c" ] || is_our_script "$(readlink -f "$dir/c" 2>/dev/null || true)"; }; then
+      ln -sf "$canon" "$dir/c" 2>/dev/null || true
+      ln -sf "$canon" "$dir/C" 2>/dev/null || true
+      hash -r >/dev/null 2>&1 || true
+      target="$canon"
+    fi
+  fi
+  say "已更新：版本 $SCRIPT_VERSION -> $new_ver（$target）"
   say "正在用新版重新进菜单……"
   exec bash "$target"
 }
@@ -3618,7 +3681,7 @@ main_menu() {
   while true; do
     load_state
     say ""
-    say "========== 节点管理器 =========="
+    say "========== 节点管理器（脚本版本 $SCRIPT_VERSION）=========="
     say "节点一：$(inst_summary 1) | 节点二：$(inst_summary 2)"
     say "当前操作：节点$INST"
     if [ "$HAS_NODE" = 1 ]; then
