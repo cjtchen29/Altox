@@ -22,7 +22,7 @@
 set -euo pipefail
 
 # 脚本版本（自更新靠它判断新旧；每次改脚本必须递增，格式 YYYYMMDDNN 纯数字可比大小）
-SCRIPT_VERSION=2026121504
+SCRIPT_VERSION=2026121505
 
 DRY_RUN=0
 
@@ -69,6 +69,44 @@ cache_bust_url() { # http(s) 地址加时间戳绕 GitHub raw CDN 缓存；file:
   esac
 }
 
+
+download_latest_script() { # download_latest_script <目标文件>：多通道拉最新版，取版本号最高的一份
+  # 通道顺序：GitHub API contents（raw 头，不走 CDN 缓存，推送后立即可见）
+  #   -> raw + 时间戳 -> jsDelivr gh 镜像。?t= 绕不过 raw CDN 已实证（2026-12-15，
+  #   1503 选 13 拉不到 1504），所以 API 放第一。SELF_INSTALL_URL 设置时只用它（测试桩）。
+  local dest="$1" cand best_ver=0 ver url
+  cand="$dest.cand.$$"
+  rm -f "$cand" "$dest.best.$$" 2>/dev/null || true
+  if [ -n "${SELF_INSTALL_URL:-}" ]; then
+    curl -fsSL "$(cache_bust_url "$SELF_INSTALL_URL")" -o "$dest" 2>/dev/null
+    return $?
+  fi
+  # 1) GitHub API：Accept raw 直接返回文件内容
+  if curl -fsSL -H "Accept: application/vnd.github.raw" \
+       "https://api.github.com/repos/cjtchen29/Altox/contents/deploy-hy2.sh?ref=main" \
+       -o "$cand" 2>/dev/null && bash -n "$cand" 2>/dev/null; then
+    ver=$(script_version_of "$cand")
+    if [ "$ver" -gt "$best_ver" ]; then best_ver="$ver"; cp "$cand" "$dest.best.$$"; fi
+    # API 给的已比当前新就不用再试别的通道
+    if [ "$best_ver" -gt "$SCRIPT_VERSION" ]; then
+      mv "$dest.best.$$" "$dest"; rm -f "$cand"; return 0
+    fi
+  fi
+  # 2) raw + 时间戳  3) jsDelivr 镜像
+  for url in \
+    "https://raw.githubusercontent.com/cjtchen29/Altox/main/deploy-hy2.sh" \
+    "https://cdn.jsdelivr.net/gh/cjtchen29/Altox@main/deploy-hy2.sh"; do
+    if curl -fsSL "$(cache_bust_url "$url")" -o "$cand" 2>/dev/null && bash -n "$cand" 2>/dev/null; then
+      ver=$(script_version_of "$cand")
+      if [ "$ver" -gt "$best_ver" ]; then best_ver="$ver"; cp "$cand" "$dest.best.$$"; fi
+      if [ "$best_ver" -gt "$SCRIPT_VERSION" ]; then break; fi
+    fi
+  done
+  rm -f "$cand"
+  if [ -f "$dest.best.$$" ]; then mv "$dest.best.$$" "$dest"; return 0; fi
+  return 1
+}
+
 # ---------- 首次运行自保存 ----------
 # 无参进菜单前跑一次：把脚本存到 $SELF_INSTALL_DIR/deploy-hy2.sh（默认 /usr/local/bin），
 # 建 c/C 软链，下次终端直接输 c 就进节点管理器。已装好则静默跳过。
@@ -111,7 +149,7 @@ self_install() {
       /dev/fd/*) # 一键命令管道拉取：从规范地址下载保存
         command -v curl >/dev/null 2>&1 || { say "缺少 curl，无法自动保存；装好 curl 后再运行一次即可。"; return 0; }
         tmp="$target.tmp.$$"
-        curl -fsSL "$(cache_bust_url "$url")" -o "$tmp" 2>/dev/null || { rm -f "$tmp" 2>/dev/null || true; say "下载脚本失败，未自动保存；下次运行时会再试。"; return 0; }
+        download_latest_script "$tmp" || { rm -f "$tmp" 2>/dev/null || true; say "下载脚本失败，未自动保存；下次运行时会再试。"; return 0; }
         mv "$tmp" "$target" 2>/dev/null || { rm -f "$tmp" 2>/dev/null || true; say "保存脚本失败，未自动保存；下次运行时会再试。"; return 0; }
         ;;
       *)
@@ -142,8 +180,8 @@ update_script() { # 菜单 13：拉最新版，验版本确实更新后替换真
   command -v curl >/dev/null 2>&1 || { say "缺少 curl，无法更新。"; return 0; }
   [ -w "$(dirname "$target")" ] || { say "目录 $(dirname "$target") 不可写，无法更新（用 sudo 再试）。"; return 0; }
   tmp="$target.tmp.$$"
-  # 加时间戳绕 CDN 缓存：刚推送就更新时，raw 可能还缓存着旧版（2026-12-15 实证）
-  curl -fsSL "$(cache_bust_url "$url")" -o "$tmp" || { rm -f "$tmp"; say "下载失败，没更新。"; return 0; }
+  # 多通道拉取（API 优先，不走 CDN）：?t= 绕不过 raw 缓存已实证，见 download_latest_script
+  download_latest_script "$tmp" || { rm -f "$tmp"; say "下载失败，没更新。"; return 0; }
   bash -n "$tmp" || { rm -f "$tmp"; say "下载的脚本语法检查没过，没更新。"; return 0; }
   new_ver=$(script_version_of "$tmp")
   if [ "$new_ver" -le "$SCRIPT_VERSION" ]; then
