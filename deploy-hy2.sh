@@ -22,12 +22,21 @@
 set -euo pipefail
 
 # 脚本版本（自更新靠它判断新旧；每次改脚本必须递增，格式 YYYYMMDDNN 纯数字可比大小）
-SCRIPT_VERSION=2026121503
+SCRIPT_VERSION=2026121504
 
 DRY_RUN=0
 
+color_on() { [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; } # 管道/重定向或 NO_COLOR 时无颜色码
 say() { # 终端输出加粗亮绿（手机小屏更清楚）；管道/重定向时无颜色码（不影响 dry-run 逐字节比对）
-  if [ -t 1 ]; then printf '\033[1;92m%s\033[0m\n' "$*"; else printf '%s\n' "$*"; fi
+  if color_on; then printf '\033[1;92m%s\033[0m\n' "$*"; else printf '%s\n' "$*"; fi
+}
+say_c() { local c="$1"; shift; if color_on; then printf '\033[%sm%s\033[0m\n' "$c" "$*"; else printf '%s\n' "$*"; fi; }
+say_title() { say_c '1;93' "$@"; } # 标题：黄
+say_info()  { say_c '1;96' "$@"; } # 信息行：青
+say_ext()   { say_c '1;95' "$@"; } # 扩展/Reality 项：品红
+say_exit()  { say_c '1;91' "$@"; } # 退出/返回：红
+prompt_c() { # 菜单提示符：红（stdin 是终端且未设 NO_COLOR 时）
+  if [ -t 0 ] && [ -z "${NO_COLOR:-}" ]; then printf '\033[1;91m%s\033[0m' "$1"; else printf '%s' "$1"; fi
 }
 nav_88() { # nav_88 <输入>：88 则完全退出脚本，否则返回 0
   if [ "$1" = "88" ]; then say "退出。"; exit 0; fi
@@ -242,9 +251,9 @@ switch_instance() { # 菜单 14：在节点一/二之间切换当前操作的节
   set_instance
   load_state
   if [ "$HAS_NODE" = 1 ]; then
-    say "当前操作：节点$INST（:$PORT ${OBFS_TYPE:-未开启混淆}）。"
+    say_info "当前操作：节点$INST（:$PORT ${OBFS_TYPE:-未开启混淆}）。"
   else
-    say "当前操作：节点$INST（还没部署）。"
+    say_info "当前操作：节点$INST（还没部署）。"
   fi
 }
 PORT=""; AUTH_PASS=""; OBFS_PASS=""; OBFS_TYPE=""; OBFS_MIN=""; OBFS_MAX=""; SNI=""
@@ -566,7 +575,7 @@ print_node() {
   else status="未知"; fi
   [ -z "$HOP_INTERVAL" ] && interval_note="（间隔未记录，显示默认值）"
   say ""
-  say "========== 当前节点 =========="
+  say_title "========== 当前节点 =========="
   say "服务状态：$status"
   say "服务器 IPv4：$host:$PORT"
   if [ -n "$host6" ]; then say "服务器 IPv6：[$host6]:$PORT"; else say "服务器 IPv6：无（本机没有 IPv6 出口）"; fi
@@ -635,7 +644,7 @@ print_node() {
 
 # ---------- 部署 ----------
 do_deploy() {
-  say "========== Hysteria2 一键部署（节点$INST） =========="
+  say_title "========== Hysteria2 一键部署（节点$INST） =========="
   local other_inst="2" other_port=""
   [ "$INST" = "2" ] && other_inst="1"
   while :; do
@@ -773,7 +782,7 @@ do_deploy() {
 
   save_meta
   say ""
-  say "========== 部署完成，节点如下 =========="
+  say_title "========== 部署完成，节点如下 =========="
   print_node
 }
 
@@ -1211,7 +1220,7 @@ ext_mieru_apply() { # 启动/应用 mita 配置并确认监听；返回 0 成功
 }
 
 deploy_mieru() {
-  say "========== Mieru (mita) 部署 =========="
+  say_title "========== Mieru (mita) 部署 =========="
   say "注意：Mieru 节点可用于 Mihomo / Clash 与 Alto X（0.9.284+），Surge 不支持。"
   load_state
   local new_port
@@ -1226,7 +1235,7 @@ deploy_mieru() {
   persist_iptables
   save_mieru_meta
   say ""
-  say "========== Mieru 部署完成 =========="
+  say_title "========== Mieru 部署完成 =========="
   print_mieru
 }
 
@@ -1241,7 +1250,7 @@ print_mieru() {
   elif ext_pid_alive "$EXT_DIR/mita.pid"; then status="active (nohup)"; else status="未运行"; fi
   [ -z "$status" ] && status="未知"
   say ""
-  say "========== Mieru 节点 =========="
+  say_title "========== Mieru 节点 =========="
   say "服务状态：$status"
   say "服务器：$host:$MI_PORT（TCP）"
   if [ -n "$host6" ]; then say "服务器 IPv6：[$host6]:$MI_PORT（TCP）"; fi
@@ -1338,16 +1347,16 @@ menu_mieru() {
   while true; do
     load_mieru_meta
     say ""
-    say "========== Mieru 管理 =========="
+    say_title "========== Mieru 管理 =========="
     if [ -n "$MI_PORT" ]; then say "当前 Mieru：$MI_PORT 端口，用户 $MI_USER"; else say "还没部署 Mieru 节点。"; fi
     say "  1) 查看 Mieru 节点"
     say "  2) 部署 / 重新部署"
     say "  3) 修改端口"
     say "  4) 修改密码"
     say "  5) 卸载"
-    say "  0) 返回"
-    say " 88) 完全退出"
-    read -r -p "选个操作 [0-5, 88]: " choice || break
+    say_exit "  0) 返回"
+    say_exit " 88) 完全退出"
+    read -r -p "$(prompt_c "选个操作 [0-5, 88]: ")" choice || break
     nav_88 "$choice"
     case "$choice" in
       1) print_mieru ;;
@@ -1448,7 +1457,7 @@ ext_sudoku_start() { # 启动 sudoku 并确认存活/监听；返回 0 成功
 }
 
 deploy_sudoku() {
-  say "========== Sudoku 部署 =========="
+  say_title "========== Sudoku 部署 =========="
   say "注意：Sudoku 节点只能用于 Mihomo / Clash 客户端，Alto X 和 Surge 不支持。"
   say "注意：Sudoku 的 key 必须由 sudoku -keygen 生成（上游要求），不是随机字符串。"
   load_state
@@ -1471,7 +1480,7 @@ deploy_sudoku() {
   persist_iptables
   save_sudoku_meta
   say ""
-  say "========== Sudoku 部署完成 =========="
+  say_title "========== Sudoku 部署完成 =========="
   print_sudoku
 }
 
@@ -1483,7 +1492,7 @@ print_sudoku() {
   if [ "$DRY_RUN" = 1 ]; then host6="<你的服务器 IPv6>"; else host6=$(public_ip6); fi
   if ext_pid_alive "$EXT_DIR/sudoku.pid"; then status="运行中"; else status="未运行"; fi
   say ""
-  say "========== Sudoku 节点 =========="
+  say_title "========== Sudoku 节点 =========="
   say "服务状态：$status"
   say "服务器：$host:$SU_PORT（TCP）"
   if [ -n "$host6" ]; then say "服务器 IPv6：[$host6]:$SU_PORT（TCP）"; fi
@@ -1560,16 +1569,16 @@ menu_sudoku() {
   while true; do
     load_sudoku_meta
     say ""
-    say "========== Sudoku 管理 =========="
+    say_title "========== Sudoku 管理 =========="
     if [ -n "$SU_PORT" ]; then say "当前 Sudoku：$SU_PORT 端口"; else say "还没部署 Sudoku 节点。"; fi
     say "  1) 查看 Sudoku 节点"
     say "  2) 部署 / 重新部署"
     say "  3) 修改端口"
     say "  4) 重新生成 key"
     say "  5) 卸载"
-    say "  0) 返回"
-    say " 88) 完全退出"
-    read -r -p "选个操作 [0-5, 88]: " choice || break
+    say_exit "  0) 返回"
+    say_exit " 88) 完全退出"
+    read -r -p "$(prompt_c "选个操作 [0-5, 88]: ")" choice || break
     nav_88 "$choice"
     case "$choice" in
       1) print_sudoku ;;
@@ -1649,7 +1658,7 @@ ext_snell_start() { # 启动 snell-server 并确认存活/监听；返回 0 成�
 }
 
 deploy_snell() {
-  say "========== Snell v4 部署 =========="
+  say_title "========== Snell v4 部署 =========="
   say "Snell 节点 Alto X 和 Surge 都能用。"
   load_state
   local new_port
@@ -1663,7 +1672,7 @@ deploy_snell() {
   persist_iptables
   save_snell_meta
   say ""
-  say "========== Snell 部署完成 =========="
+  say_title "========== Snell 部署完成 =========="
   print_snell
 }
 
@@ -1675,7 +1684,7 @@ print_snell() {
   if [ "$DRY_RUN" = 1 ]; then host6="<你的服务器 IPv6>"; else host6=$(public_ip6); fi
   if ext_pid_alive "$EXT_DIR/snell.pid"; then status="运行中"; else status="未运行"; fi
   say ""
-  say "========== Snell 节点 =========="
+  say_title "========== Snell 节点 =========="
   say "服务状态：$status"
   say "服务器：$host:$SN_PORT（TCP，双栈监听）"
   if [ -n "$host6" ]; then say "服务器 IPv6：[$host6]:$SN_PORT（TCP，双栈监听）"; fi
@@ -1754,16 +1763,16 @@ menu_snell() {
   while true; do
     load_snell_meta
     say ""
-    say "========== Snell 管理 =========="
+    say_title "========== Snell 管理 =========="
     if [ -n "$SN_PORT" ]; then say "当前 Snell：$SN_PORT 端口"; else say "还没部署 Snell 节点。"; fi
     say "  1) 查看 Snell 节点"
     say "  2) 部署 / 重新部署"
     say "  3) 修改端口"
     say "  4) 修改 PSK"
     say "  5) 卸载"
-    say "  0) 返回"
-    say " 88) 完全退出"
-    read -r -p "选个操作 [0-5, 88]: " choice || break
+    say_exit "  0) 返回"
+    say_exit " 88) 完全退出"
+    read -r -p "$(prompt_c "选个操作 [0-5, 88]: ")" choice || break
     nav_88 "$choice"
     case "$choice" in
       1) print_snell ;;
@@ -1945,7 +1954,7 @@ reality_running() {
 }
 
 deploy_reality() {
-  say "========== Reality (VLESS+Vision) 部署 =========="
+  say_title "========== Reality (VLESS+Vision) 部署 =========="
   say "Reality 节点 Surge / QX / Alto X（开发中）可用；服务端 sing-box。"
   load_state
   local new_port dest
@@ -1965,7 +1974,7 @@ deploy_reality() {
   persist_iptables
   save_reality_meta
   say ""
-  say "========== Reality 部署完成 =========="
+  say_title "========== Reality 部署完成 =========="
   print_reality
 }
 
@@ -1977,7 +1986,7 @@ print_reality() {
   if [ "$DRY_RUN" = 1 ]; then host6="<你的服务器 IPv6>"; else host6=$(public_ip6); fi
   if reality_running; then status="运行中"; else status="未运行"; fi
   say ""
-  say "========== Reality 节点 =========="
+  say_title "========== Reality 节点 =========="
   say "服务状态：$status"
   say "服务器：$host:$RL_PORT（TCP）"
   if [ -n "$host6" ]; then say "服务器 IPv6：[$host6]:$RL_PORT（TCP）"; fi
@@ -2075,7 +2084,7 @@ menu_reality() {
   while true; do
     load_reality_meta
     say ""
-    say "========== Reality 管理 =========="
+    say_title "========== Reality 管理 =========="
     if [ -n "$RL_PORT" ]; then say "当前 Reality：$RL_PORT 端口，SNI $RL_SNI"; else say "还没部署 Reality 节点。"; fi
     say "  1) 查看 Reality 节点"
     say "  2) 部署 / 重新部署"
@@ -2086,9 +2095,9 @@ menu_reality() {
     say "  7) 重启"
     say "  8) 状态"
     say "  9) 卸载"
-    say "  0) 返回"
-    say " 88) 完全退出"
-    read -r -p "选个操作 [0-9, 88]: " choice || break
+    say_exit "  0) 返回"
+    say_exit " 88) 完全退出"
+    read -r -p "$(prompt_c "选个操作 [0-9, 88]: ")" choice || break
     nav_88 "$choice"
     case "$choice" in
       1) print_reality ;;
@@ -2344,7 +2353,7 @@ tb_reinstall_os_menu() { # $1=InstallNET.sh 参数前缀：重装 OS 选择菜�
     say "0. 取消安装"
     say "88. 完全退出"
     say "---------------------"
-    read -r -p "请输入你的选择 [0-14, 88]: " sub_choice || return 0
+    read -r -p "$(prompt_c "请输入你的选择 [0-14, 88]: ")" sub_choice || return 0
     nav_88 "$sub_choice"
     case "$sub_choice" in
       1) tb_run_remote "bash InstallNET.sh -debian 12" ;;
@@ -2606,7 +2615,7 @@ tb_sys_14() {
     say "0. 返回上一级选单"
     say "88. 完全退出"
     say "------------------------"
-    read -r -p "请输入你的选择 [0-5, 88]: " sub_choice || return 0
+    read -r -p "$(prompt_c "请输入你的选择 [0-5, 88]: ")" sub_choice || return 0
     nav_88 "$sub_choice"
     case "$sub_choice" in
       1)
@@ -2673,7 +2682,7 @@ tb_sys_16() {
       say "0. 返回上一级选单"
       say "88. 完全退出"
       say "------------------------"
-      read -r -p "请输入你的选择 [0-2, 88]: " sub_choice || return 0
+      read -r -p "$(prompt_c "请输入你的选择 [0-2, 88]: ")" sub_choice || return 0
       nav_88 "$sub_choice"
       case "$sub_choice" in
         1)
@@ -2808,7 +2817,7 @@ tb_sys_17() {
       say "0. 返回上一级选单"
       say "88. 完全退出"
       say "------------------------"
-      read -r -p "请输入你的选择 [0-7, 9, 88]: " sub_choice || return 0
+      read -r -p "$(prompt_c "请输入你的选择 [0-7, 9, 88]: ")" sub_choice || return 0
       nav_88 "$sub_choice"
       case "$sub_choice" in
         1)
@@ -2974,7 +2983,7 @@ tb_sys_19() {
     say "0. 返回上一级"
     say "88. 完全退出"
     say "------------------------"
-    read -r -p "请选择操作 [0-6, 88]: " choice || return 0
+    read -r -p "$(prompt_c "请选择操作 [0-6, 88]: ")" choice || return 0
     nav_88 "$choice"
     case "$choice" in
       1)
@@ -3041,7 +3050,7 @@ tb_sys_20() {
     say "0. 返回上一级选单"
     say "88. 完全退出"
     say "------------------------"
-    read -r -p "请输入你的选择 [0-2, 88]: " sub_choice || return 0
+    read -r -p "$(prompt_c "请输入你的选择 [0-2, 88]: ")" sub_choice || return 0
     nav_88 "$sub_choice"
     case "$sub_choice" in
       1)
@@ -3049,7 +3058,7 @@ tb_sys_20() {
         [ -z "$newquest" ] && { say "命令为空，已取消。"; continue; }
         say "------------------------"
         say "1. 每周任务                 2. 每天任务"
-        read -r -p "请输入你的选择 [1-2, 88]: " dingshi || return 0
+        read -r -p "$(prompt_c "请输入你的选择 [1-2, 88]: ")" dingshi || return 0
         nav_88 "$dingshi"
         case "$dingshi" in
           1)
@@ -3091,7 +3100,7 @@ tb_sys_21() {
     say "0. 返回上一级选单"
     say "88. 完全退出"
     say "------------------------"
-    read -r -p "请输入你的选择 [0-2, 88]: " sub_choice || return 0
+    read -r -p "$(prompt_c "请输入你的选择 [0-2, 88]: ")" sub_choice || return 0
     nav_88 "$sub_choice"
     case "$sub_choice" in
       1)
@@ -3157,7 +3166,7 @@ tb_sys_22() {
     say "0. 返回上一级选单"
     say "88. 完全退出"
     say "------------------------"
-    read -r -p "请输入你的选择 [0-4, 88]: " sub_choice || return 0
+    read -r -p "$(prompt_c "请输入你的选择 [0-4, 88]: ")" sub_choice || return 0
     nav_88 "$sub_choice"
     case "$sub_choice" in
       1)
@@ -3235,7 +3244,7 @@ tb_sys_23() {
     say " 0. 返回上一级选单"
     say "88. 完全退出"
     say "------------------------"
-    read -r -p "请输入你的选择 [0-8, 11-16, 21-26, 88]: " sub_choice || return 0
+    read -r -p "$(prompt_c "请输入你的选择 [0-8, 11-16, 21-26, 88]: ")" sub_choice || return 0
     nav_88 "$sub_choice"
     case "$sub_choice" in
       1) tb_dry "timedatectl set-timezone Asia/Shanghai" && continue; timedatectl set-timezone Asia/Shanghai ;;
@@ -3511,7 +3520,7 @@ menu_sys_tools() {
   local choice=""
   while true; do
     say ""
-    say "========== VPS工具箱 - 系统工具 =========="
+    say_title "========== VPS工具箱 - 系统工具 =========="
     say " 1. 设置脚本启动快捷键         9. 禁用 ROOT 账户创建新账户"
     say " 2. 修改 ROOT 密码              10. 切换优先 ipv4/ipv6"
     say " 3. 开启 ROOT 密码登录          11. 查看端口占用状态"
@@ -3534,7 +3543,7 @@ menu_sys_tools() {
     say " 0. 返回 VPS工具箱"
     say "88. 完全退出"
     say "------------------------"
-    read -r -p "请输入你的选择 [0-25, 80, 99, 88]: " choice || return 0
+    read -r -p "$(prompt_c "请输入你的选择 [0-25, 80, 99, 88]: ")" choice || return 0
     nav_88 "$choice"
     case "$choice" in
       1) tb_sys_1 ;;
@@ -3574,7 +3583,7 @@ menu_test_scripts() {
   local choice=""
   while true; do
     say ""
-    say "========== VPS工具箱 - 测试脚本合集 =========="
+    say_title "========== VPS工具箱 - 测试脚本合集 =========="
     say "---- IP 及解锁状态检测 -------"
     say " 1. ChatGPT 解锁状态检测"
     say " 2. Region 流媒体解锁测试"
@@ -3600,7 +3609,7 @@ menu_test_scripts() {
     say " 0. 返回 VPS工具箱"
     say "88. 完全退出"
     say "---------------------------"
-    read -r -p "请输入你的选择 [0-13, 88]: " choice || return 0
+    read -r -p "$(prompt_c "请输入你的选择 [0-13, 88]: ")" choice || return 0
     nav_88 "$choice"
     case "$choice" in
       1) tb_test_1 ;;
@@ -3626,7 +3635,7 @@ menu_oracle() {
   local choice=""
   while true; do
     say ""
-    say "========== VPS工具箱 - 甲骨文专区 =========="
+    say_title "========== VPS工具箱 - 甲骨文专区 =========="
     say " 1. 一键闲置机器活跃（装 CPU/内存/带宽占用防回收，不需 API key，需 systemd）"
     say " 2. 开启 ROOT 密码登录"
     say "------------------------"
@@ -3638,7 +3647,7 @@ menu_oracle() {
     say " 0. 返回 VPS工具箱"
     say "88. 完全退出"
     say "------------------------"
-    read -r -p "请输入你的选择 [0-5, 88]: " choice || return 0
+    read -r -p "$(prompt_c "请输入你的选择 [0-5, 88]: ")" choice || return 0
     nav_88 "$choice"
     case "$choice" in
       1) tb_oci_1 ;;
@@ -3656,14 +3665,14 @@ menu_toolbox() { # VPS工具箱：主菜单 12 进来；三组：系统工具 / 
   local choice=""
   while true; do
     say ""
-    say "========== VPS工具箱 =========="
+    say_title "========== VPS工具箱 =========="
     say "跑别人脚本的项会先亮出完整命令、问一次确认再运行；重装/改 ROOT/改 SSH/重启等高危项都有确认，选 N 即停。"
     say " 1) 系统工具"
     say " 2) 测试脚本合集"
     say " 3) 甲骨文专区"
-    say " 0) 返回主菜单"
-    say "88) 完全退出"
-    read -r -p "选个分组 [0-3, 88]: " choice || return 0
+    say_exit " 0) 返回主菜单"
+    say_exit "88) 完全退出"
+    read -r -p "$(prompt_c "选个分组 [0-3, 88]: ")" choice || return 0
     nav_88 "$choice"
     case "$choice" in
       1) menu_sys_tools ;;
@@ -3681,11 +3690,11 @@ main_menu() {
   while true; do
     load_state
     say ""
-    say "========== 节点管理器（脚本版本 $SCRIPT_VERSION）=========="
-    say "节点一：$(inst_summary 1) | 节点二：$(inst_summary 2)"
-    say "当前操作：节点$INST"
+    say_title "========== 节点管理器（脚本版本 $SCRIPT_VERSION）=========="
+    say_info "节点一：$(inst_summary 1) | 节点二：$(inst_summary 2)"
+    say_info "当前操作：节点$INST"
     if [ "$HAS_NODE" = 1 ]; then
-      say "当前节点：$PORT 端口，跳跃 ${HOP_RANGE:-未开启}，SNI $SNI"
+      say_info "当前节点：$PORT 端口，跳跃 ${HOP_RANGE:-未开启}，SNI $SNI"
       say "  1) 查看当前节点"
       say "  2) 修改主端口"
       say "  3) 修改跳跃端口"
@@ -3695,18 +3704,18 @@ main_menu() {
       say "  7) 重新部署（覆盖当前节点）"
       say "  8) 卸载节点"
       say ""
-      say "  ── 扩展节点（与 HY2 独立，各用自己的端口与凭据）──"
-      say "  9) Mieru 管理（Mihomo/Clash、Alto X）"
-      say "  10) Sudoku 管理（仅 Mihomo/Clash）"
-      say "  11) Snell 管理（Alto X/Surge 可用）"
-      say "  扩展节点：$(ext_summary)"
+      say_ext "  ── 扩展节点（与 HY2 独立，各用自己的端口与凭据）──"
+      say_ext "  9) Mieru 管理（Mihomo/Clash、Alto X）"
+      say_ext "  10) Sudoku 管理（仅 Mihomo/Clash）"
+      say_ext "  11) Snell 管理（Alto X/Surge 可用）"
+      say_info "  扩展节点：$(ext_summary)"
       say "  12) VPS工具箱（系统工具 / 测试脚本 / 甲骨文专区）"
       say "  13) 更新脚本到最新版"
       say "  14) 切换节点（当前：节点$INST）"
-      say "  15) Reality 管理（VLESS+Vision，sing-box）"
-      say "  0) 退出"
-      say " 88) 完全退出"
-      read -r -p "选个操作 [0-15, 88]: " choice || break
+      say_ext "  15) Reality 管理（VLESS+Vision，sing-box）"
+      say_exit "  0) 退出"
+      say_exit " 88) 完全退出"
+      read -r -p "$(prompt_c "选个操作 [0-15, 88]: ")" choice || break
       nav_88 "$choice"
       case "$choice" in
         1) print_node ;;
@@ -3728,21 +3737,21 @@ main_menu() {
         *) say "没这个选项，选 0-15 或 88。" ;;
       esac
     else
-      say "这台机器上还没有节点。"
+      say_info "这台机器上还没有节点。"
       say "  1) 部署新节点"
       say ""
-      say "  ── 扩展节点（与 HY2 独立，各用自己的端口与凭据）──"
-      say "  9) Mieru 管理（Mihomo/Clash、Alto X）"
-      say "  10) Sudoku 管理（仅 Mihomo/Clash）"
-      say "  11) Snell 管理（Alto X/Surge 可用）"
-      say "  扩展节点：$(ext_summary)"
+      say_ext "  ── 扩展节点（与 HY2 独立，各用自己的端口与凭据）──"
+      say_ext "  9) Mieru 管理（Mihomo/Clash、Alto X）"
+      say_ext "  10) Sudoku 管理（仅 Mihomo/Clash）"
+      say_ext "  11) Snell 管理（Alto X/Surge 可用）"
+      say_info "  扩展节点：$(ext_summary)"
       say "  12) VPS工具箱（系统工具 / 测试脚本 / 甲骨文专区）"
       say "  13) 更新脚本到最新版"
       say "  14) 切换节点（当前：节点$INST）"
-      say "  15) Reality 管理（VLESS+Vision，sing-box）"
-      say "  0) 退出"
-      say " 88) 完全退出"
-      read -r -p "选个操作 [0-15, 88]: " choice || break
+      say_ext "  15) Reality 管理（VLESS+Vision，sing-box）"
+      say_exit "  0) 退出"
+      say_exit " 88) 完全退出"
+      read -r -p "$(prompt_c "选个操作 [0-15, 88]: ")" choice || break
       nav_88 "$choice"
       case "$choice" in
         1) do_deploy ;;
