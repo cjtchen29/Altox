@@ -8,7 +8,7 @@
 #   两个节点可以一种 salamander、一种 gecko；同一个节点只能一种混淆。卸载节点一会删共用的
 #   hysteria 二进制和用户，节点二还在时不要卸节点一（脚本会先警告）。
 #   菜单 13：更新脚本到最新版（从 GitHub 拉取，语法检查通过后替换并重进菜单）。
-#   扩展节点（菜单 9/10/11）：同一台机器上另起 Mieru / Sudoku / Snell 节点，
+#   扩展节点（菜单 9/10/11/15）：同一台机器上另起 Mieru / Sudoku / Snell / Reality 节点，
 #   各用自己的端口与凭据（Snell 可用 Alto X/Surge；Mieru、Sudoku 只能用 Mihomo/Clash）
 #   VPS工具箱（菜单 12）：系统工具 / 测试脚本合集 / 甲骨文专区（见“VPS工具箱”一节）。
 #   扩展状态存在 /etc/hy2-ext/（dry-run 时在 ./hy2-dryrun/ext/）；HY2 流程与菜单项 1-8 不动。
@@ -960,7 +960,7 @@ port_in_use() { # port_in_use <port>：正在监听返回 0（没 ss 就认为�
 ext_port_taken() { # ext_port_taken <port>：已被 HY2/扩展节点占用或正在监听返回 0
   local p="$1"
   [ -n "${PORT:-}" ] && [ "$p" = "$PORT" ] && return 0
-  grep -qE "^(MI|SU|SN)_PORT=${p}$" "$EXT_DIR"/*.meta 2>/dev/null && return 0
+  grep -qE "^(MI|SU|SN|RL)_PORT=${p}$" "$EXT_DIR"/*.meta 2>/dev/null && return 0
   port_in_use "$p"
 }
 
@@ -1714,7 +1714,336 @@ menu_snell() {
   done
 }
 
-ext_summary() { # 一行汇总三个扩展节点的状态（只读 meta，不探活）
+
+# ---- Reality (VLESS+Vision, sing-box) 状态 ----
+RL_PORT=""; RL_UUID=""; RL_PRIV=""; RL_PUB=""; RL_SID=""; RL_DEST=""; RL_SNI=""
+save_reality_meta() {
+  mkdir -p "$EXT_DIR"
+  {
+    printf 'RL_PORT=%q\n' "$RL_PORT"
+    printf 'RL_UUID=%q\n' "$RL_UUID"
+    printf 'RL_PRIV=%q\n' "$RL_PRIV"
+    printf 'RL_PUB=%q\n' "$RL_PUB"
+    printf 'RL_SID=%q\n' "$RL_SID"
+    printf 'RL_DEST=%q\n' "$RL_DEST"
+    printf 'RL_SNI=%q\n' "$RL_SNI"
+  } > "$EXT_DIR/reality.meta"
+  chmod 600 "$EXT_DIR/reality.meta"
+}
+load_reality_meta() {
+  RL_PORT=""; RL_UUID=""; RL_PRIV=""; RL_PUB=""; RL_SID=""; RL_DEST=""; RL_SNI=""
+  # shellcheck disable=SC1090
+  [ -f "$EXT_DIR/reality.meta" ] && . "$EXT_DIR/reality.meta"
+  return 0
+}
+
+ask_reality_port() { # 同 ask_ext_port，但允许 443 等特权端口（root 跑，Reality 惯例 443）
+  local def="$1" ans tries=0
+  while [ "$tries" -lt 9 ]; do
+    tries=$((tries+1))
+    ans=$(ask "Reality 监听端口" "$def")
+    case "$ans" in ''|*[!0-9]*) say "端口要是数字 1-65535。" >&2; continue ;; esac
+    if [ "$ans" -lt 1 ] || [ "$ans" -gt 65535 ]; then say "端口范围 1-65535。" >&2; continue; fi
+    if ext_port_taken "$ans"; then say "端口 $ans 已被占用，换一个。" >&2; continue; fi
+    printf '%s' "$ans"
+    return 0
+  done
+  say "多次尝试都没拿到空闲端口，退出。" >&2
+  return 1
+}
+
+ext_reality_install() { # 下载 sing-box 到 /usr/local/bin/sing-box；复用已有的
+  if [ -x /usr/local/bin/sing-box ]; then say "sing-box 已安装，复用：/usr/local/bin/sing-box"; return 0; fi
+  local arch=""
+  case "$(uname -m)" in
+    x86_64|amd64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    armv7l) arch=armv7 ;;
+  esac
+  if [ -z "$arch" ]; then say "这个架构（$(uname -m)）上游没有 sing-box 发布包，Reality 装不了。"; return 1; fi
+  if [ "$DRY_RUN" = 1 ]; then say "[DRY RUN] 会从 SagerNet/sing-box 最新 release 下载 linux-${arch} 包"; return 0; fi
+  local asset_url
+  asset_url=$(curl -fsSL "https://api.github.com/repos/SagerNet/sing-box/releases/latest" | grep -oE "https://github\\.com/SagerNet/sing-box/releases/download/[^\\\"]*linux-${arch}\\.tar\\.gz" | head -n 1)
+  [ -n "$asset_url" ] || { say "没找到 sing-box linux-${arch} 包，检查 GitHub 访问。"; return 1; }
+  mkdir -p /tmp/singbox-dl
+  curl -fsSL "$asset_url" -o /tmp/singbox-dl/sing-box.tar.gz || { say "sing-box 下载失败。"; return 1; }
+  [ -s /tmp/singbox-dl/sing-box.tar.gz ] && tar -tzf /tmp/singbox-dl/sing-box.tar.gz >/dev/null 2>&1 || { say "sing-box 包损坏。"; return 1; }
+  mkdir -p /tmp/singbox-dl/x
+  tar -xzf /tmp/singbox-dl/sing-box.tar.gz -C /tmp/singbox-dl/x >/dev/null 2>&1
+  local sbin
+  sbin=$(find /tmp/singbox-dl/x -type f -name "sing-box" 2>/dev/null | head -n 1)
+  [ -n "$sbin" ] || { say "sing-box 包里没找到二进制。"; return 1; }
+  cp -f "$sbin" /usr/local/bin/sing-box && chmod +x /usr/local/bin/sing-box
+  rm -rf /tmp/singbox-dl
+  return 0
+}
+
+reality_gen_creds() { # 生成 UUID + X25519 密钥对 + shortId 填进 RL_*；失败返回 1
+  if [ "$DRY_RUN" = 1 ]; then
+    RL_UUID="00000000-0000-4000-8000-000000000000"
+    RL_PRIV="DRY-RUN-PLACEHOLDER"; RL_PUB="DRY-RUN-PLACEHOLDER"; RL_SID="0123456789abcdef"
+    say "[DRY RUN] 跳过 sing-box generate，凭据写占位符；真部署时由 sing-box 生成。"
+    return 0
+  fi
+  [ -x /usr/local/bin/sing-box ] || { say "sing-box 二进制不在。"; return 1; }
+  RL_UUID=$(/usr/local/bin/sing-box generate uuid) || return 1
+  local kp
+  kp=$(/usr/local/bin/sing-box generate reality-keypair) || return 1
+  RL_PRIV=$(printf '%s\n' "$kp" | sed -n 's/^[Pp]rivate[Kk]ey:[[:space:]]*//p' | head -n 1)
+  RL_PUB=$(printf '%s\n' "$kp" | sed -n 's/^[Pp]ublic[Kk]ey:[[:space:]]*//p' | head -n 1)
+  [ -n "$RL_UUID" ] && [ -n "$RL_PRIV" ] && [ -n "$RL_PUB" ] || { say "sing-box generate 没给出可用凭据。"; return 1; }
+  RL_SID=$(openssl rand -hex 8)
+  return 0
+}
+
+ext_reality_write_config() { # 写 $EXT_DIR/reality.json（sing-box 格式）
+  mkdir -p "$EXT_DIR"
+  local dest_host="${RL_DEST%:*}" dest_port="${RL_DEST##*:}"
+  cat > "$EXT_DIR/reality.json" <<EOF
+{
+  "log": { "level": "info", "timestamp": true },
+  "inbounds": [
+    {
+      "type": "vless",
+      "tag": "vless-reality-in",
+      "listen": "::",
+      "listen_port": ${RL_PORT},
+      "users": [
+        { "name": "reality", "uuid": "${RL_UUID}", "flow": "xtls-rprx-vision" }
+      ],
+      "tls": {
+        "enabled": true,
+        "server_name": "${RL_SNI}",
+        "reality": {
+          "enabled": true,
+          "handshake": { "server": "${dest_host}", "server_port": ${dest_port} },
+          "private_key": "${RL_PRIV}",
+          "short_id": ["${RL_SID}"]
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    { "type": "direct", "tag": "direct" }
+  ],
+  "route": { "final": "direct" }
+}
+EOF
+  chmod 600 "$EXT_DIR/reality.json"
+}
+
+reality_systemd() { command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; }
+
+ext_reality_write_unit() {
+  cat > /etc/systemd/system/hy2-reality.service <<EOF
+[Unit]
+Description=sing-box VLESS Reality (deploy-hy2)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/sing-box run -c ${EXT_DIR}/reality.json
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload >/dev/null 2>&1 || true
+}
+
+ext_reality_start() { # 启动 Reality 服务并确认监听；返回 0 成功
+  if [ "$DRY_RUN" = 1 ]; then say "[DRY RUN] 跳过启动 sing-box（真部署写 hy2-reality systemd 服务并启动）"; return 0; fi
+  [ -x /usr/local/bin/sing-box ] || { say "sing-box 二进制不在。"; return 1; }
+  /usr/local/bin/sing-box check -c "$EXT_DIR/reality.json" >/dev/null 2>&1 \
+    || { say "reality.json 没通过 sing-box check，见 $EXT_DIR/reality.json"; return 1; }
+  if reality_systemd; then
+    ext_reality_write_unit
+    systemctl enable hy2-reality >/dev/null 2>&1 || true
+    systemctl restart hy2-reality || { say "hy2-reality 服务启动失败，journalctl -u hy2-reality 看日志。"; return 1; }
+  else
+    ext_kill_pidfile "$EXT_DIR/reality.pid"
+    nohup /usr/local/bin/sing-box run -c "$EXT_DIR/reality.json" >"$EXT_DIR/reality.log" 2>&1 &
+    printf '%s' "$!" > "$EXT_DIR/reality.pid"
+  fi
+  sleep 1
+  reality_running || { say "sing-box 启动后没在跑，见日志。"; return 1; }
+  if command -v ss >/dev/null 2>&1 && ! port_in_use "$RL_PORT"; then say "sing-box 在跑，但端口 $RL_PORT 没监听。"; return 1; fi
+  return 0
+}
+
+reality_running() {
+  if [ "$DRY_RUN" = 0 ] && reality_systemd; then
+    systemctl is-active --quiet hy2-reality 2>/dev/null && return 0
+  fi
+  ext_pid_alive "$EXT_DIR/reality.pid"
+}
+
+deploy_reality() {
+  say "========== Reality (VLESS+Vision) 部署 =========="
+  say "Reality 节点 Surge / QX / Alto X（开发中）可用；服务端 sing-box。"
+  load_state
+  local new_port dest
+  new_port=$(ask_reality_port "443") || return 0
+  dest=$(ask "伪装目标 dest（host:port，SNI 取 host）" "www.microsoft.com:443")
+  case "$dest" in
+    *[!A-Za-z0-9.:-]*|*:*:*|*:|.*) say "dest 格式不对，要 host:port（如 www.microsoft.com:443）。"; return 0 ;;
+    *:[0-9]*) ;;
+    *) dest="${dest}:443" ;;
+  esac
+  RL_PORT="$new_port"; RL_DEST="$dest"; RL_SNI="${dest%:*}"
+  ext_reality_install || return 0
+  reality_gen_creds || return 0
+  ext_reality_write_config
+  ext_reality_start || { say "Reality 启动失败，配置已留在 $EXT_DIR/reality.json。"; return 0; }
+  ext_firewall_open "$RL_PORT"
+  persist_iptables
+  save_reality_meta
+  say ""
+  say "========== Reality 部署完成 =========="
+  print_reality
+}
+
+print_reality() {
+  load_reality_meta
+  if [ -z "$RL_PORT" ]; then say "这台机器上还没部署 Reality 节点。"; return 0; fi
+  local host host6 status=""
+  if [ "$DRY_RUN" = 1 ]; then host="<你的服务器公网 IP>"; else host=$(public_ip); fi
+  if [ "$DRY_RUN" = 1 ]; then host6="<你的服务器 IPv6>"; else host6=$(public_ip6); fi
+  if reality_running; then status="运行中"; else status="未运行"; fi
+  say ""
+  say "========== Reality 节点 =========="
+  say "服务状态：$status"
+  say "服务器：$host:$RL_PORT（TCP）"
+  if [ -n "$host6" ]; then say "服务器 IPv6：[$host6]:$RL_PORT（TCP）"; fi
+  say "UUID：$RL_UUID"
+  say "SNI / dest：$RL_SNI / $RL_DEST"
+  say "PublicKey：$RL_PUB"
+  say "ShortId：$RL_SID"
+  say "Flow：xtls-rprx-vision"
+  say ""
+  say "--- Surge 节点行（直接粘进 [Proxy]）---"
+  say "Reality = vless, $host, $RL_PORT, username=$RL_UUID, flow=xtls-rprx-vision, sni=$RL_SNI, reality-public-key=$RL_PUB, reality-short-id=$RL_SID"
+  say ""
+  say "--- QX 节点行 ---"
+  say "vless=$host:$RL_PORT, method=none, password=$RL_UUID, obfs=over-tls, obfs-host=$RL_SNI, reality-base64-pubkey=$RL_PUB, reality-hex-shortid=$RL_SID, vless-flow=xtls-rprx-vision, udp-relay=true, tag=Reality"
+  say ""
+  say "--- vless:// 链接 ---"
+  say "vless://${RL_UUID}@${host}:${RL_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${RL_SNI}&fp=chrome&pbk=${RL_PUB}&sid=${RL_SID}&type=tcp#Reality"
+  return 0
+}
+
+mod_reality_port() {
+  load_reality_meta
+  if [ -z "$RL_PORT" ]; then say "还没部署 Reality 节点。"; return 0; fi
+  local old="$RL_PORT" new=""
+  new=$(ask_reality_port "$RL_PORT") || return 0
+  [ "$new" = "$old" ] && { say "没变。"; return 0; }
+  RL_PORT="$new"
+  ext_reality_write_config
+  if [ "$DRY_RUN" = 0 ]; then
+    ext_reality_start || say "端口改了但 sing-box 启动失败，配置已更新。"
+    ext_firewall_close "$old"; ext_firewall_open "$RL_PORT"
+    persist_iptables
+  fi
+  save_reality_meta
+  say "Reality 端口已改成 $new。"
+  print_reality
+}
+
+mod_reality_creds() { # 重新生成 UUID + 密钥对 + shortId（客户端全部要更新）
+  load_reality_meta
+  if [ -z "$RL_PORT" ]; then say "还没部署 Reality 节点。"; return 0; fi
+  reality_gen_creds || return 0
+  ext_reality_write_config
+  if [ "$DRY_RUN" = 0 ]; then
+    ext_reality_start || say "凭据换了但 sing-box 启动失败，配置已更新。"
+  fi
+  save_reality_meta
+  say "Reality 凭据已重新生成（UUID/公钥/ShortId 都换了，客户端要更新）。"
+  print_reality
+}
+
+reality_svc() { # reality_svc <start|stop|restart|status>
+  load_reality_meta
+  if [ -z "$RL_PORT" ]; then say "还没部署 Reality 节点。"; return 0; fi
+  if [ "$DRY_RUN" = 1 ]; then say "[DRY RUN] 会对 hy2-reality 服务执行 $1"; return 0; fi
+  case "$1" in
+    start) ext_reality_start && say "Reality 已启动。" ;;
+    stop)
+      if reality_systemd; then systemctl stop hy2-reality || true; else ext_kill_pidfile "$EXT_DIR/reality.pid"; fi
+      say "Reality 已停止。" ;;
+    restart) ext_reality_start && say "Reality 已重启。" ;;
+    status)
+      if reality_running; then say "Reality 运行中（$RL_PORT 端口）。"; else say "Reality 未运行。"; fi
+      if reality_systemd; then systemctl status hy2-reality --no-pager 2>/dev/null | head -n 12 || true; fi
+      ;;
+  esac
+  return 0
+}
+
+uninstall_reality() {
+  load_reality_meta
+  if [ -z "$RL_PORT" ] && [ ! -f "$EXT_DIR/reality.json" ]; then say "这台机器上没部署 Reality 节点。"; return 0; fi
+  local ans
+  say "要卸载 Reality 节点吗？这会停掉 sing-box、删掉配置和凭据（HY2 和其他扩展节点不受影响）。"
+  ans=$(ask "输入 yes 确认卸载" "")
+  [ "$ans" = "yes" ] || { say "取消了。"; return 0; }
+  if [ "$DRY_RUN" = 0 ]; then
+    if reality_systemd; then
+      systemctl stop hy2-reality >/dev/null 2>&1 || true
+      systemctl disable hy2-reality >/dev/null 2>&1 || true
+      rm -f /etc/systemd/system/hy2-reality.service
+      systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    ext_kill_pidfile "$EXT_DIR/reality.pid"
+    rm -f /usr/local/bin/sing-box
+    [ -n "$RL_PORT" ] && ext_firewall_close "$RL_PORT"
+    persist_iptables
+  fi
+  rm -f "$EXT_DIR/reality.meta" "$EXT_DIR/reality.json" "$EXT_DIR/reality.pid" "$EXT_DIR/reality.log"
+  say "Reality 节点已卸载。"
+}
+
+menu_reality() {
+  local choice=""
+  while true; do
+    load_reality_meta
+    say ""
+    say "========== Reality 管理 =========="
+    if [ -n "$RL_PORT" ]; then say "当前 Reality：$RL_PORT 端口，SNI $RL_SNI"; else say "还没部署 Reality 节点。"; fi
+    say "  1) 查看 Reality 节点"
+    say "  2) 部署 / 重新部署"
+    say "  3) 修改端口"
+    say "  4) 重新生成凭据"
+    say "  5) 启动"
+    say "  6) 停止"
+    say "  7) 重启"
+    say "  8) 状态"
+    say "  9) 卸载"
+    say "  0) 返回"
+    say " 88) 完全退出"
+    read -r -p "选个操作 [0-9, 88]: " choice || break
+    nav_88 "$choice"
+    case "$choice" in
+      1) print_reality ;;
+      2) deploy_reality ;;
+      3) mod_reality_port ;;
+      4) mod_reality_creds ;;
+      5) reality_svc start ;;
+      6) reality_svc stop ;;
+      7) reality_svc restart ;;
+      8) reality_svc status ;;
+      9) uninstall_reality ;;
+      0) break ;;
+      *) say "没这个选项，选 0-9 或 88。" ;;
+    esac
+  done
+}
+
+ext_summary() { # 一行汇总扩展节点的状态（只读 meta，不探活）
   local out="" p=""
   p=$(grep -E '^MI_PORT=' "$EXT_DIR/mieru.meta" 2>/dev/null | cut -d= -f2)
   [ -n "$p" ] && out="Mieru:$p" || out="Mieru:未部署"
@@ -1722,6 +2051,8 @@ ext_summary() { # 一行汇总三个扩展节点的状态（只读 meta，不探
   [ -n "$p" ] && out="$out | Sudoku:$p" || out="$out | Sudoku:未部署"
   p=$(grep -E '^SN_PORT=' "$EXT_DIR/snell.meta" 2>/dev/null | cut -d= -f2)
   [ -n "$p" ] && out="$out | Snell:$p" || out="$out | Snell:未部署"
+  p=$(grep -E '^RL_PORT=' "$EXT_DIR/reality.meta" 2>/dev/null | cut -d= -f2)
+  [ -n "$p" ] && out="$out | Reality:$p" || out="$out | Reality:未部署"
   printf '%s' "$out"
 }
 
@@ -3305,13 +3636,14 @@ main_menu() {
       say "  9) Mieru 管理（Mihomo/Clash、Alto X）"
       say "  10) Sudoku 管理（仅 Mihomo/Clash）"
       say "  11) Snell 管理（Alto X/Surge 可用）"
+      say "  15) Reality 管理（VLESS+Vision，sing-box）"
       say "  扩展节点：$(ext_summary)"
       say "  12) VPS工具箱（系统工具 / 测试脚本 / 甲骨文专区）"
       say "  13) 更新脚本到最新版"
       say "  14) 切换节点（当前：节点$INST）"
       say "  0) 退出"
       say " 88) 完全退出"
-      read -r -p "选个操作 [0-14, 88]: " choice || break
+      read -r -p "选个操作 [0-15, 88]: " choice || break
       nav_88 "$choice"
       case "$choice" in
         1) print_node ;;
@@ -3325,11 +3657,12 @@ main_menu() {
         9) menu_mieru ;;
         10) menu_sudoku ;;
         11) menu_snell ;;
+        15) menu_reality ;;
         12) menu_toolbox ;;
         13) update_script ;;
         14) switch_instance ;;
         0) break ;;
-        *) say "没这个选项，选 0-14 或 88。" ;;
+        *) say "没这个选项，选 0-15 或 88。" ;;
       esac
     else
       say "这台机器上还没有节点。"
@@ -3339,24 +3672,26 @@ main_menu() {
       say "  9) Mieru 管理（Mihomo/Clash、Alto X）"
       say "  10) Sudoku 管理（仅 Mihomo/Clash）"
       say "  11) Snell 管理（Alto X/Surge 可用）"
+      say "  15) Reality 管理（VLESS+Vision，sing-box）"
       say "  扩展节点：$(ext_summary)"
       say "  12) VPS工具箱（系统工具 / 测试脚本 / 甲骨文专区）"
       say "  13) 更新脚本到最新版"
       say "  14) 切换节点（当前：节点$INST）"
       say "  0) 退出"
       say " 88) 完全退出"
-      read -r -p "选个操作 [0-14, 88]: " choice || break
+      read -r -p "选个操作 [0-15, 88]: " choice || break
       nav_88 "$choice"
       case "$choice" in
         1) do_deploy ;;
         9) menu_mieru ;;
         10) menu_sudoku ;;
         11) menu_snell ;;
+        15) menu_reality ;;
         12) menu_toolbox ;;
         13) update_script ;;
         14) switch_instance ;;
         0) break ;;
-        *) say "没这个选项，选 0、1、9-14 或 88。" ;;
+        *) say "没这个选项，选 0、1、9-15 或 88。" ;;
       esac
     fi
   done
