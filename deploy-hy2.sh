@@ -22,7 +22,7 @@
 set -euo pipefail
 
 # 脚本版本（自更新靠它判断新旧；每次改脚本必须递增，格式 YYYYMMDDNN 纯数字可比大小）
-SCRIPT_VERSION=2026121502
+SCRIPT_VERSION=2026121503
 
 DRY_RUN=0
 
@@ -3699,11 +3699,11 @@ main_menu() {
       say "  9) Mieru 管理（Mihomo/Clash、Alto X）"
       say "  10) Sudoku 管理（仅 Mihomo/Clash）"
       say "  11) Snell 管理（Alto X/Surge 可用）"
-      say "  15) Reality 管理（VLESS+Vision，sing-box）"
       say "  扩展节点：$(ext_summary)"
       say "  12) VPS工具箱（系统工具 / 测试脚本 / 甲骨文专区）"
       say "  13) 更新脚本到最新版"
       say "  14) 切换节点（当前：节点$INST）"
+      say "  15) Reality 管理（VLESS+Vision，sing-box）"
       say "  0) 退出"
       say " 88) 完全退出"
       read -r -p "选个操作 [0-15, 88]: " choice || break
@@ -3735,11 +3735,11 @@ main_menu() {
       say "  9) Mieru 管理（Mihomo/Clash、Alto X）"
       say "  10) Sudoku 管理（仅 Mihomo/Clash）"
       say "  11) Snell 管理（Alto X/Surge 可用）"
-      say "  15) Reality 管理（VLESS+Vision，sing-box）"
       say "  扩展节点：$(ext_summary)"
       say "  12) VPS工具箱（系统工具 / 测试脚本 / 甲骨文专区）"
       say "  13) 更新脚本到最新版"
       say "  14) 切换节点（当前：节点$INST）"
+      say "  15) Reality 管理（VLESS+Vision，sing-box）"
       say "  0) 退出"
       say " 88) 完全退出"
       read -r -p "选个操作 [0-15, 88]: " choice || break
