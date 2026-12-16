@@ -22,7 +22,7 @@
 set -euo pipefail
 
 # 脚本版本（自更新靠它判断新旧；每次改脚本必须递增，格式 YYYYMMDDNN 纯数字可比大小）
-SCRIPT_VERSION=2026121505
+SCRIPT_VERSION=2026121602
 
 DRY_RUN=0
 
@@ -415,6 +415,68 @@ gen_selfsigned() { # 用当前 SNI 当 CN 生成自签证书（EC prime256v1，1
 }
 
 # ---------- iptables / ufw ----------
+hop_exempt_udp() { # hop_exempt_udp <port>：非 HY2 协议的 UDP 端口排除在跳跃 DNAT 之外
+  # 2026-12-16 教训：跳跃规则把入站 UDP 2000-50000 全 DNAT 给 HY2，TUIC/Snell 的
+  # UDP 包到网卡就被转走，外部永远连不上（本机 loopback 不走 PREROUTING 所以测着是通的）。
+  # 而 rand_port() 随机端口是 20000-39999，整个落在默认跳跃范围 20000-50000 里，
+  # 脚本自己部署的扩展协议个个中招。RETURN 必须插在 PREROUTING 链首、跳跃规则之前。
+  [ "$DRY_RUN" = 1 ] && return 0
+  local port="$1"
+  if command -v iptables >/dev/null 2>&1; then
+    iptables -t nat -C PREROUTING -p udp --dport "$port" -j RETURN 2>/dev/null \
+      || iptables -t nat -I PREROUTING 1 -p udp --dport "$port" -j RETURN 2>/dev/null || true
+    iptables -C INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null \
+      || iptables -I INPUT 1 -p udp --dport "$port" -j ACCEPT 2>/dev/null || true
+  fi
+  if command -v ip6tables >/dev/null 2>&1; then
+    ip6tables -t nat -C PREROUTING -p udp --dport "$port" -j RETURN 2>/dev/null \
+      || ip6tables -t nat -I PREROUTING 1 -p udp --dport "$port" -j RETURN 2>/dev/null || true
+    ip6tables -C INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null \
+      || ip6tables -I INPUT 1 -p udp --dport "$port" -j ACCEPT 2>/dev/null || true
+  fi
+  if ufw_active; then ufw allow "$port/udp" >/dev/null 2>&1 || true; fi
+  return 0
+}
+
+hop_exempt_del_udp() { # hop_exempt_del_udp <port>：扩展协议卸载/改端口时删掉它的跳跃例外
+  [ "$DRY_RUN" = 1 ] && return 0
+  local port="$1"
+  if command -v iptables >/dev/null 2>&1; then
+    while iptables -t nat -C PREROUTING -p udp --dport "$port" -j RETURN 2>/dev/null; do
+      iptables -t nat -D PREROUTING -p udp --dport "$port" -j RETURN 2>/dev/null || break
+    done
+    while iptables -C INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null; do
+      iptables -D INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null || break
+    done
+  fi
+  if command -v ip6tables >/dev/null 2>&1; then
+    while ip6tables -t nat -C PREROUTING -p udp --dport "$port" -j RETURN 2>/dev/null; do
+      ip6tables -t nat -D PREROUTING -p udp --dport "$port" -j RETURN 2>/dev/null || break
+    done
+    while ip6tables -C INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null; do
+      ip6tables -D INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null || break
+    done
+  fi
+  if ufw_active; then ufw --force delete allow "$port/udp" >/dev/null 2>&1 || true; fi
+  return 0
+}
+
+port_in_hop_range() { # port_in_hop_range <port> <range>：range 如 20000-50000 或 1234;5000-6000
+  local port="$1" range="$2" old_ifs="$IFS" item lo hi
+  IFS=';'
+  for item in $range; do
+    IFS="$old_ifs"
+    case "$item" in
+      *-*) lo="${item%%-*}"; hi="${item##*-}" ;;
+      *) lo="$item"; hi="$item" ;;
+    esac
+    if [ "$port" -ge "$lo" ] 2>/dev/null && [ "$port" -le "$hi" ] 2>/dev/null; then return 0; fi
+    IFS=';'
+  done
+  IFS="$old_ifs"
+  return 1
+}
+
 apply_hopping() { # 按 HOP_RANGE / PORT / IFACE 加 DNAT + INPUT 放行
   [ -z "$HOP_RANGE" ] && return 0
   if [ "$DRY_RUN" = 1 ]; then say "[DRY RUN] 跳跃 $HOP_RANGE 经 $IFACE DNAT 到 :$PORT（跳过 iptables）"; return 0; fi
@@ -458,6 +520,14 @@ apply_hopping() { # 按 HOP_RANGE / PORT / IFACE 加 DNAT + INPUT 放行
       || ip6tables -A INPUT -p udp --dport "$PORT" -j ACCEPT 2>/dev/null \
       || say "警告：v6 主端口放行规则添加失败：UDP $PORT，请检查端口是否合法。"
   fi
+  # 跳跃范围里已有别的 UDP 服务（扩展协议、手动部署的 TUIC 等）一律排除，
+  # 否则它们的包会被上面的 DNAT 转给 HY2。HY2 主端口自己不排除。
+  local p
+  for p in $( { ss -uln 2>/dev/null | awk 'NR>1 {n=split($4,a,":"); print a[n]}'; \
+                grep -hoE '^(MI|SU|SN|RL)_PORT=[0-9]+' /etc/hy2-ext/*.meta 2>/dev/null | cut -d= -f2; } | sort -un ); do
+    [ "$p" = "$PORT" ] && continue
+    port_in_hop_range "$p" "$HOP_RANGE" && hop_exempt_udp "$p"
+  done
   return 0
 }
 
@@ -1093,8 +1163,11 @@ ask_ext_port() { # ask_ext_port <提示> <默认值>：返回一个空闲端口�
 iptables_allow_tcp() { # 检查后加 INPUT 放行 TCP（dry-run 跳过）
   [ "$DRY_RUN" = 1 ] && return 0
   command -v iptables >/dev/null 2>&1 || return 0
-  iptables -C INPUT -p tcp --dport "$1" -j ACCEPT 2>/dev/null \
-    || iptables -A INPUT -p tcp --dport "$1" -j ACCEPT 2>/dev/null || true
+  # 必须插到链首：Oracle 默认 INPUT 有 REJECT 规则，-A 追加到它后面永远匹配不到
+  while iptables -C INPUT -p tcp --dport "$1" -j ACCEPT 2>/dev/null; do
+    iptables -D INPUT -p tcp --dport "$1" -j ACCEPT 2>/dev/null || break
+  done
+  iptables -I INPUT 1 -p tcp --dport "$1" -j ACCEPT 2>/dev/null || true
   return 0
 }
 iptables_del_tcp() {
@@ -1115,8 +1188,8 @@ ufw_del_tcp() {
   ufw_active || return 0
   ufw --force delete allow "$1/tcp" >/dev/null 2>&1 || true
 }
-ext_firewall_open() { iptables_allow_tcp "$1"; ufw_allow_tcp "$1"; }
-ext_firewall_close() { iptables_del_tcp "$1"; ufw_del_tcp "$1"; }
+ext_firewall_open() { iptables_allow_tcp "$1"; ufw_allow_tcp "$1"; hop_exempt_udp "$1"; }
+ext_firewall_close() { iptables_del_tcp "$1"; ufw_del_tcp "$1"; hop_exempt_del_udp "$1"; }
 
 ext_pid_alive() { # ext_pid_alive <pidfile>：pidfile 里的进程还在返回 0
   local pf="$1" pid
@@ -1854,7 +1927,8 @@ ask_reality_port() { # 同 ask_ext_port，但允许 443 等特权端口（root �
     ans=$(ask "Reality 监听端口" "$def")
     case "$ans" in ''|*[!0-9]*) say "端口要是数字 1-65535。" >&2; continue ;; esac
     if [ "$ans" -lt 1 ] || [ "$ans" -gt 65535 ]; then say "端口范围 1-65535。" >&2; continue; fi
-    if ext_port_taken "$ans"; then say "端口 $ans 已被占用，换一个。" >&2; continue; fi
+    load_reality_meta
+    if [ "$ans" != "$RL_PORT" ] && ext_port_taken "$ans"; then say "端口 $ans 已被占用，换一个。" >&2; continue; fi
     printf '%s' "$ans"
     return 0
   done
@@ -2013,6 +2087,8 @@ deploy_reality() {
   save_reality_meta
   say ""
   say_title "========== Reality 部署完成 =========="
+  say "注意：脚本只开了本机 iptables/ufw。云厂商安全组/VCN 入站规则脚本改不了，"
+  say "必须在云控制台放行 TCP $RL_PORT 入站，否则外面连不上（连接被拒/超时）。"
   print_reality
 }
 
